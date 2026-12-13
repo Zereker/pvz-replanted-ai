@@ -1,0 +1,13 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+logs/
+src/logs/
+src/_*.png
+debug_*.png
+train_yolo/dataset/
+train_yolo/runs/
+train_yolo/roboflow_pvz/
+train_yolo/ref_repo/

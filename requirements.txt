@@ -1,0 +1,8 @@
+mss
+numpy
+opencv-python-headless
+pyautogui
+pyobjc-framework-Quartz
+ultralytics
+gymnasium
+stable-baselines3
