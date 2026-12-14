@@ -55,3 +55,19 @@ if __name__ == "__main__":
         print("✅ 找到游戏窗口:", info)
     else:
         print("⚠️  当前屏幕上未检测到可见的 PvZ Replanted 窗口（可能未启动或在其他全屏空间）。")
+
+
+def capture_window(window_id: int):
+    """按窗口 ID 直接抓取游戏窗口画面（BGR），即使被其他窗口遮挡也能拿到；失败返回 None。
+    用 NominalResolution 得到逻辑像素尺寸（与窗口坐标 1:1）。"""
+    import numpy as np
+    img = Quartz.CGWindowListCreateImage(
+        Quartz.CGRectNull, Quartz.kCGWindowListOptionIncludingWindow, window_id,
+        Quartz.kCGWindowImageBoundsIgnoreFraming | Quartz.kCGWindowImageNominalResolution)
+    if img is None:
+        return None
+    w, h = Quartz.CGImageGetWidth(img), Quartz.CGImageGetHeight(img)
+    bpr = Quartz.CGImageGetBytesPerRow(img)
+    data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(img))
+    arr = np.frombuffer(data, dtype=np.uint8).reshape(h, bpr // 4, 4)[:, :w, :3]
+    return np.ascontiguousarray(arr)

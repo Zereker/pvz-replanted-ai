@@ -168,7 +168,12 @@ class StrategyEngine:
             cards.append(Card(s.index, name, PLANT_ROLE.get(name, "other"), cost,
                               self._slot_ready(s, state.sun, state.timestamp)))
         elapsed = (state.timestamp - (self.battle_start or state.timestamp)) * self.speed
-        a, placement = self.hrl.decide(state, elapsed, cards, self.planted)
+        # 封禁中的格子（刚种失败）以 "blocked" 角色传给执行器：执行器视为占用、但不计入任何角色的数量
+        roles = dict(self.planted)
+        for rc, until in self.cell_cooldown.items():
+            if until > state.timestamp and rc not in roles:
+                roles[rc] = "blocked"
+        a, placement = self.hrl.decide(state, elapsed, cards, roles)
         if placement is None:
             return None
         slot, r, c = placement
@@ -214,12 +219,17 @@ class StrategyEngine:
             self.slot_last_plant[slot] = ts
             self.pending = None
             return
-        if state.sun is not None and sun_before - state.sun >= card[1] - 30:
+        # 成功的两个信号（满足其一）：卡片进入冷却变暗；或阳光按价格减少。
+        # 每帧都在捡阳光，阳光会同时增减，只看阳光会把成功误判成失败，所以以卡片冷却为主
+        slot_state = next((x for x in state.slots if x.index == slot), None)
+        cooling = slot_state is not None and not slot_state.ready and state.timestamp > ts
+        if cooling or (state.sun is not None and sun_before - state.sun >= card[1] - 30):
             self.slot_last_plant[slot] = ts
             self.pending = None
         elif state.timestamp - ts > 2.5 / self.speed:
+            # 种植失败（格子其实被占、或点击没生效）：撤销记录，并把该格封禁约 15 秒（游戏内），避免反复种同一格
             self.planted.pop((r, c), None)
-            self.cell_cooldown.pop((r, c), None)
+            self.cell_cooldown[(r, c)] = state.timestamp + 15.0 / self.speed
             self.pending = None
 
     def _forget_lost_plants(self, state: GameState):
@@ -229,6 +239,7 @@ class StrategyEngine:
         for t in state.threats:
             lead[t.row] = min(lead.get(t.row, 9), t.leftmost_col)
         for (r, c) in list(self.planted):
+            # 正在啃植物的僵尸，YOLO 框中心常落在植物左侧一格，所以要越过至少一整格才算植物没了
             if lead.get(r, 9) < c:
                 self.planted.pop((r, c), None)
                 self.cell_cooldown.pop((r, c), None)

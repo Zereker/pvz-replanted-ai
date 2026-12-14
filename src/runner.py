@@ -17,7 +17,7 @@ ROOT_DIR = os.path.dirname(V3_DIR)
 sys.path.insert(0, ROOT_DIR)
 sys.path.insert(0, V3_DIR)
 
-from detect_window import find_pvz_window, is_frontmost
+from detect_window import capture_window, find_pvz_window, is_frontmost
 from layout import BANK_STRIP, CONFIRM_YES, LETS_ROCK
 from levels import level_info
 from ocr import read_level, read_speed
@@ -93,23 +93,23 @@ def main():
                 time.sleep(5.0)
                 continue
 
-            # 游戏窗口被遮挡时，截到的是别的窗口，点击也会点到别的应用上：先切回游戏并跳过本轮
-            if not is_frontmost(win["window_id"]):
-                if time.time() - last_activate > 3.0:
-                    print("🪟 游戏窗口不在最前面，切回游戏，本轮不截图不点击", flush=True)
-                    subprocess.run(["osascript", "-e", 'tell application "PvZ Replanted" to activate'], check=False)
-                    last_activate = time.time()
-                time.sleep(0.5)
-                continue
+            # 按窗口 ID 抓图：即使游戏被其他窗口挡住也能看到画面（感知永不中断，游戏结束/胜利都能察觉）
+            t_capture = time.time()
+            bgr = capture_window(win["window_id"])
+            if bgr is None:
+                try:
+                    mon = {"left": win["x"], "top": win["y"], "width": win["w"], "height": win["h"]}
+                    bgr = cv2.cvtColor(np.array(sct.grab(mon)), cv2.COLOR_BGRA2BGR)
+                except Exception:
+                    time.sleep(0.3)
+                    continue
 
-            try:
-                mon = {"left": win["x"], "top": win["y"], "width": win["w"], "height": win["h"]}
-                t_capture = time.time()
-                raw_bgra = np.array(sct.grab(mon))
-                bgr = cv2.cvtColor(raw_bgra, cv2.COLOR_BGRA2BGR)
-            except Exception:
-                time.sleep(0.3)
-                continue
+            # 点击必须作用在游戏上：游戏不在最前面时先切回，本轮只感知、记录，不点击
+            front = is_frontmost(win["window_id"])
+            if not front and time.time() - last_activate > 1.5:
+                print("🪟 游戏窗口不在最前面，切回游戏（本轮只感知不点击）", flush=True)
+                subprocess.run(["osascript", "-e", 'tell application "PvZ Replanted" to activate'], check=False)
+                last_activate = time.time()
 
             h, w = bgr.shape[:2]
             scale_x, scale_y = w / win["w"], h / win["h"]
@@ -125,7 +125,8 @@ def main():
                 round_reviewed = False
                 non_battle_ticks = 0
                 if round_stats is None:
-                    round_stats = {"start": time.time(), "plants": 0, "collects": 0, "sun_gained": 0, "level": None}
+                    round_stats = {"start": time.time(), "plants": 0, "collects": 0, "sun_gained": 0, "level": None,
+                                   "speed_clicks": 0}
                     last_sun = None
                     round_recorded = False
                     battle_setup_done = False
@@ -142,15 +143,21 @@ def main():
                             print(f"🗺️  关卡 {li.name}：{li.scene}{'（夜）' if li.night else ''} {li.rows} 行"
                                   f"{'，特殊关 ' + li.special if li.special else ''}", flush=True)
                     sp = read_speed(bgr)
-                    if sp and abs(sp[0] - TARGET_SPEED) > 0.01:
+                    if sp:
+                        strategy.speed = sp[0]  # 策略的时间换算始终用实际读到的倍速
+                    speed_ok = sp is not None and abs(sp[0] - TARGET_SPEED) <= 0.01
+                    if sp and not speed_ok and front and round_stats["speed_clicks"] < 8:
+                        # 游戏对"鼠标刚移过来的第一次点击"不响应（只算悬停）：先移过去停 0.2 秒再点，每次升一档
                         lx, ly = to_logic(*sp[1])
-                        real_click(lx, ly, 0.05)  # 每次点击升一档，下次设置时再读数确认
-                        print(f"⏩ 游戏倍速 {sp[0]}x -> 目标 {TARGET_SPEED}x", flush=True)
+                        pyautogui.moveTo(lx, ly)
+                        time.sleep(0.2)
+                        real_click(lx, ly, 0.05)
+                        round_stats["speed_clicks"] += 1
+                        print(f"⏩ 游戏倍速 {sp[0]}x -> 目标 {TARGET_SPEED}x（第 {round_stats['speed_clicks']} 次）", flush=True)
                         last_setup_try = time.time() - 1.4  # 尽快复读
-                    elif sp:
-                        strategy.speed = sp[0]
+                    # 调到目标档，或已尝试 8 次（放弃，按实际倍速运行），并且读到了关卡号：本局设置完成
                     battle_setup_done = round_stats["level"] is not None and sp is not None \
-                        and abs(sp[0] - TARGET_SPEED) <= 0.01
+                        and (speed_ok or round_stats["speed_clicks"] >= 8)
                 # 用卡牌图库补认还没认出的卡槽（开局 + 每 5 秒一次）。已认出的不覆盖：
                 # 选卡页上的卡片是亮的、最准；战斗中冷却变灰的卡偶尔会被认错
                 if not slots_classified or time.time() - last_identify > 5.0:
@@ -196,6 +203,12 @@ def main():
                     if state.screen != "PLANT_SELECT":
                         strategy.set_slot_roles({})  # 下一局可能换了卡组，旧角色作废（选卡页会重新设定）
                         strategy.slot_cards = {}
+
+            if not front:
+                if state.screen == "GAME_OVER":
+                    end_round("lose")
+                time.sleep(0.3)
+                continue
 
             # 先把场上的阳光一次点完（每次点击几十毫秒），再做种植决策：捡阳光不和种植抢同一帧
             if state.screen == "IN_BATTLE" and state.drops:

@@ -88,8 +88,8 @@ SPEED_RE = re.compile(r"([0-9])\s*[.,:]\s*([0-9])\s*[xX×]")
 
 def read_speed(bgr: np.ndarray) -> Optional[Tuple[float, Tuple[int, int]]]:
     """读取战斗画面右下角的游戏速度（1.0x / 1.5x / 2.0x / 2.5x），返回 (倍速, 速度按钮中心像素坐标)。
-    OCR 文字框的左边界会吞进按钮图标的一部分，右边界可靠：按钮中心 ≈ 右边界 - 2.4 × 文字框高度
-    （1440x900 实测：文字框 x 1339~1411、高 37，按钮中心 x 1322）。"""
+    OCR 文字框的左边界有时吞进按钮图标、高度也随字色变化（白字 37、红字 25），只有右边界稳定（1408~1411）：
+    按钮中心 = 右边界 - 89 像素（1440x900 实测，按画面高度缩放；1.0x 与 2.5x 两档都验证过）。"""
     h, w = bgr.shape[:2]
     x0, y0 = int(w * 0.75), int(h * 0.82)
     roi = bgr[y0:, x0:]
@@ -101,13 +101,23 @@ def read_speed(bgr: np.ndarray) -> Optional[Tuple[float, Tuple[int, int]]]:
         m = SPEED_RE.search(text.replace(" ", ""))
         if not m:
             continue
-        whole = "2" if m.group(1) == "7" else m.group(1)  # 2.5x 是红色字，"2" 常被认成 "7"
+        whole = m.group(1)
+        if whole == "7":
+            # 花体字的 "1" 和红色的 "2" 都常被认成 "7"：按字色区分——只有 2.5x 是红字，其余档位是白字
+            tx1, ty1, tx2, ty2 = [int(v / k) for v in (bx1, by1, bx2, by2)]
+            patch = roi[max(0, ty1):ty2, max(0, tx1):tx2]
+            red = 0.0
+            if patch.size:
+                hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+                red = float(np.mean(((hsv[:, :, 0] < 10) | (hsv[:, :, 0] > 170)) & (hsv[:, :, 1] > 120)
+                                    & (hsv[:, :, 2] > 120)))
+            whole = "2" if red > 0.05 else "1"
         speed = float(f"{whole}.{m.group(2)}")
         if speed not in (1.0, 1.5, 2.0, 2.5):
             continue
-        tx2, th = bx2 / k, (by2 - by1) / k
+        tx2 = bx2 / k
         cy = (by1 + by2) / 2 / k
-        bx = x0 + tx2 - 2.4 * th
+        bx = x0 + tx2 - 89.0 * h / 900.0
         return speed, (int(bx), int(y0 + cy))
     return None
 
