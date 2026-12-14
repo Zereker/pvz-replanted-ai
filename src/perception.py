@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 from state import CellState, DropItem, GameState, SlotState, ZombieThreat
 from layout import CHOOSER_HEADER, SUN_ROI, Layout
-from ocr import read_number
+from ocr import read_number, read_text
 from sun_reader import SunReader
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -54,6 +54,7 @@ class PerceptionEngine:
         self.layout = Layout()
         self._sun_cache = (None, 0.0)
         self._prev_drops = ([], 0.0)
+        self._last_ocr_check = 0.0
         self._last_sun_ocr = 0.0
         self.card_lib = self._load_card_library()
         # 同一帧画面的预处理缓存，供多个按钮模板共用
@@ -103,8 +104,10 @@ class PerceptionEngine:
                 self._cache_img2 = bgr if f == 1.0 else cv2.resize(bgr, (0, 0), fx=f, fy=f, interpolation=cv2.INTER_AREA)
             src = self._cache_img2
         best = None
-        # 锚点已定位时缩放已知，只需一个尺度；缩放后的模板按 (模板, 尺度) 缓存，避免每帧重新缩放
-        for mul in ((1.0,) if self.layout.ready else (1.0, 0.97, 1.03)):
+        # 锚点已定位时缩放已知，通常只需一个尺度；每 5 帧做一次多尺度兜底（锚点尺度略偏时单尺度会漏掉按钮）。
+        # 缩放后的模板按 (模板, 尺度) 缓存，避免每帧重新缩放
+        multi = not self.layout.ready or self._frame_no % 5 == 0
+        for mul in ((1.0, 0.97, 1.03) if multi else (1.0,)):
             sc = round(base_sc * mul * f, 3)
             key_t = (id(tpl), sc, mode)
             t = self._tpl_cache.get(key_t)
@@ -271,7 +274,31 @@ class PerceptionEngine:
             hsv = cv2.cvtColor(header, cv2.COLOR_BGR2HSV)
             if float(np.mean(cv2.inRange(hsv, np.array([5, 120, 40]), np.array([28, 255, 230])) > 0)) > 0.50:
                 return "PLANT_SELECT" if self.layout.locate_chooser(bgr) else "OTHER_UI"
+        # 独立保险：每 5 秒用 OCR 读一次屏幕中央的文字，模板匹配因任何原因失效时也能发现弹窗
+        dialog = self._ocr_dialog_check(bgr)
+        if dialog:
+            return dialog
         return "IN_BATTLE"
+
+    def _ocr_dialog_check(self, bgr: np.ndarray) -> Optional[str]:
+        now = time.time()
+        if now - self._last_ocr_check < 5.0:
+            return None
+        self._last_ocr_check = now
+        h, w = bgr.shape[:2]
+        x0, y0 = int(w * 0.2), int(h * 0.25)
+        crop = bgr[y0:int(h * 0.8), x0:int(w * 0.8)]
+        k = min(1.0, 700.0 / max(1, crop.shape[1]))
+        small = cv2.resize(crop, (0, 0), fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1 else crop
+        for text, score, (bx1, by1, bx2, by2) in read_text(small):
+            for key, screen in (("再次尝试", "GAME_OVER"), ("返回游戏", "PAUSE_MENU")):
+                if key in text and score > 0.6:
+                    cx = x0 + int((bx1 + bx2) / 2 / k)
+                    cy = y0 + int((by1 + by2) / 2 / k)
+                    self.screen_hit = (cx, cy, float(score))
+                    print(f"🔎 OCR 发现弹窗「{text}」-> {screen}", flush=True)
+                    return screen
+        return None
 
     def parse_slots(self, bgr: np.ndarray) -> List[SlotState]:
         slots = []

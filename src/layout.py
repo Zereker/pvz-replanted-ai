@@ -58,6 +58,7 @@ class Anchor:
         self.ay = 0.0
         self.score = 0.0
         self._shape: Optional[Tuple[int, int]] = None
+        self._last_full = 0.0
 
     def _match(self, gray, s, region):
         x1, y1, x2, y2 = region
@@ -82,9 +83,13 @@ class Anchor:
         return False
 
     def locate(self, gray: np.ndarray) -> bool:
-        """先快速复核，失败再全范围多尺度搜索"""
-        if self.verify(gray):
+        """先快速复核，失败再全范围多尺度搜索。另外每 10 秒强制完整搜索一次：
+        若首次定位发生在画面过渡期（尺度略偏），快速复核仍可能通过，偏差会一直保留"""
+        import time
+        now = time.time()
+        if now - self._last_full < 10.0 and self.verify(gray):
             return True
+        self._last_full = now
         h, w = gray.shape
         region = (0, 0, int(w * self.search[0]), int(h * self.search[1]))
         s0 = h / REF_FRAME_H
