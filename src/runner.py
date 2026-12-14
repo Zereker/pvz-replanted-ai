@@ -40,7 +40,27 @@ def real_click(x: int, y: int, hold: float = 0.05):
     pyautogui.mouseUp()
 
 
+def acquire_single_instance_lock():
+    """同一时间只允许一个 runner 控制鼠标：两个 bot 同时操作游戏会互相干扰，结果也不可信"""
+    import fcntl
+    os.makedirs(os.path.join(V3_DIR, "logs"), exist_ok=True)
+    f = open(os.path.join(V3_DIR, "logs", "runner.lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("⚠️  已有另一个 runner 在运行，本进程退出（先停止旧进程）", flush=True)
+        sys.exit(1)
+    f.write(str(os.getpid()))
+    f.flush()
+    return f  # 保持文件打开，进程退出时自动释放锁
+
+
+_RUNNER_LOCK = None
+
+
 def main():
+    global _RUNNER_LOCK
+    _RUNNER_LOCK = acquire_single_instance_lock()
     perception = PerceptionEngine(rows=6, cols=9)
     strategy = StrategyEngine()
     telemetry = TelemetryLogger(os.path.join(V3_DIR, "logs"))
@@ -60,6 +80,22 @@ def main():
     last_setup_try = 0.0
     last_sun = None
     t_capture = time.time()
+
+    slot_votes = {}  # 卡槽 -> {选卡网格坐标: 票数}
+
+    def vote_slots(bar, weight: int = 1):
+        """卡槽识别投票：每次识别给对应格子投票，取得票最多的结果。选卡动画中、战斗中卡片变暗时偶尔认错，
+        多次识别后会被纠正（旧做法"认出就不再覆盖"会把早期的错误锁死）"""
+        for i, rc in enumerate(bar):
+            if rc is not None:
+                slot_votes.setdefault(i, {})
+                slot_votes[i][rc] = slot_votes[i].get(rc, 0) + weight
+        cards = {i: max(v, key=v.get) for i, v in slot_votes.items()}
+        roles = {i: CHOOSER_ROLES.get(rc, "attacker") for i, rc in cards.items()}
+        changed = roles != strategy.slot_roles or cards != strategy.slot_cards
+        strategy.set_slot_roles(roles)
+        strategy.slot_cards = cards
+        return changed, roles
 
     def end_round(result: str):
         nonlocal round_stats, round_recorded
@@ -163,14 +199,9 @@ def main():
                 if not slots_classified or time.time() - last_identify > 5.0:
                     last_identify = time.time()
                     bar = perception.identify_bar_cards(bgr)
-                    roles = dict(strategy.slot_roles)
-                    for i, rc in enumerate(bar):
-                        if rc is not None and i not in roles:
-                            roles[i] = CHOOSER_ROLES.get(rc, "attacker")
-                            strategy.slot_cards[i] = rc
-                    if roles != strategy.slot_roles:
-                        strategy.set_slot_roles(roles)
-                        print(f"🃏 卡槽识别: {bar} -> 角色 {roles}", flush=True)
+                    changed, roles = vote_slots(bar, 1)
+                    if changed:
+                        print(f"🃏 卡槽识别(战斗中投票): {bar} -> 角色 {roles}", flush=True)
                     if not slots_classified:
                         slots_classified = True
                         stuck_select_count = 0
@@ -203,6 +234,7 @@ def main():
                     if state.screen != "PLANT_SELECT":
                         strategy.set_slot_roles({})  # 下一局可能换了卡组，旧角色作废（选卡页会重新设定）
                         strategy.slot_cards = {}
+                        slot_votes.clear()
 
             if not front:
                 if state.screen == "GAME_OVER":
@@ -317,11 +349,13 @@ def main():
                 time.sleep(0.8)
                 # 选完后重新截图，把顶部卡槽与选卡网格做图像匹配，认出每个卡槽是什么植物
                 # （戴夫强制选卡的关卡里，卡槽顺序和点击顺序不一致，不能按点击顺序推断）
-                after = cv2.cvtColor(np.array(sct.grab(mon)), cv2.COLOR_BGRA2BGR)
-                bar = perception.identify_bar_cards(after)
-                roles = {i: CHOOSER_ROLES.get(rc, "attacker") for i, rc in enumerate(bar) if rc is not None}
-                strategy.set_slot_roles(roles)
-                strategy.slot_cards = {i: rc for i, rc in enumerate(bar) if rc is not None}
+                # 等卡片飞入卡槽的动画结束，再识别两次（选卡页上卡片是亮的，每票权重 2）
+                slot_votes.clear()
+                for _ in range(2):
+                    time.sleep(0.8)
+                    after = capture_window(win["window_id"])
+                    bar = perception.identify_bar_cards(after if after is not None else bgr)
+                    _, roles = vote_slots(bar, 2)
                 print(f"🃏 卡槽识别: {bar} -> 角色 {roles}", flush=True)
                 # 点击底部【躁起来吧！】按钮
                 for bx, by in LETS_ROCK:
