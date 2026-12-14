@@ -53,11 +53,13 @@ class PerceptionEngine:
         self.kernel = np.ones((5, 5), np.uint8)
         self.layout = Layout()
         self._sun_cache = (None, 0.0)
+        self._prev_drops = ([], 0.0)
         self._last_sun_ocr = 0.0
         self.card_lib = self._load_card_library()
         # 同一帧画面的预处理缓存，供多个按钮模板共用
         self._cache_key = self._cache_img = self._cache_key2 = self._cache_img2 = None
         self._frame_no = 0
+        self._tpl_cache = {}
         self.prev_gray: Optional[np.ndarray] = None
         self.screen_hit: Optional[Tuple[int, int, float]] = None
         self.sun_reader = SunReader(os.path.join(BASE_DIR, "templates", "digits"))
@@ -101,11 +103,16 @@ class PerceptionEngine:
                 self._cache_img2 = bgr if f == 1.0 else cv2.resize(bgr, (0, 0), fx=f, fy=f, interpolation=cv2.INTER_AREA)
             src = self._cache_img2
         best = None
-        for mul in (1.0, 0.97, 1.03):
-            sc = base_sc * mul * f
-            t = cv2.resize(tpl, (0, 0), fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
-            if mode == "green":
-                t = _green_text(t)
+        # 锚点已定位时缩放已知，只需一个尺度；缩放后的模板按 (模板, 尺度) 缓存，避免每帧重新缩放
+        for mul in ((1.0,) if self.layout.ready else (1.0, 0.97, 1.03)):
+            sc = round(base_sc * mul * f, 3)
+            key_t = (id(tpl), sc, mode)
+            t = self._tpl_cache.get(key_t)
+            if t is None:
+                t = cv2.resize(tpl, (0, 0), fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
+                if mode == "green":
+                    t = _green_text(t)
+                self._tpl_cache[key_t] = t
             if src.shape[0] < t.shape[0] or src.shape[1] < t.shape[1]:
                 continue
             _, mv, _, ml = cv2.minMaxLoc(cv2.matchTemplate(src, t, cv2.TM_CCOEFF_NORMED))
@@ -190,6 +197,27 @@ class PerceptionEngine:
             return v
         cached, ts = self._sun_cache
         return cached if now - ts < 1.0 else None
+
+    def _mark_settled(self, state: GameState):
+        """和上一帧比较掉落物位置：基本不动（10 像素内）为已落地；同一列且向下移动为下落中，记下下落速度，
+        点击时按"截图到点击经过的时间"预判位置（每帧感知约 0.3 秒，2.5 倍速下阳光每秒落约 200 像素）。"""
+        tol = self.layout.length(10)
+        prev, prev_t = self._prev_drops
+        dt = state.timestamp - prev_t
+        for d in state.drops:
+            d.settled = False
+            d.vy = 0.0
+            for x, y in prev:
+                if abs(d.px - x) > tol:
+                    continue
+                dy = d.py - y
+                if abs(dy) <= tol:
+                    d.settled = True
+                    break
+                if 0 < dy <= self.layout.length(400) and dt > 0:
+                    d.vy = dy / dt
+                    break
+        self._prev_drops = ([(d.px, d.py) for d in state.drops], state.timestamp)
 
     def detect_award(self, bgr: np.ndarray) -> Optional[Tuple[int, int]]:
         """通关后掉落的奖励（钱袋/新植物卡片）上方会出现黄色向下箭头。找到箭头则返回奖励本体的点击位置。"""
@@ -409,6 +437,7 @@ class PerceptionEngine:
             state.threats = self.detect_threats(bgr)
             state.drops = self.detect_drops(bgr)
             state.award = self.detect_award(bgr)
+            self._mark_settled(state)
             if self.yolo is not None:
                 res = self.yolo.predict(bgr, imgsz=640, conf=0.35, verbose=False)[0]
                 dets = [
@@ -424,6 +453,7 @@ class PerceptionEngine:
         - 僵尸按行汇总为 threats（有结果时覆盖帧差法）
         - 植物框决定格子占用（覆盖边缘密度法，后者会把僵尸/阳光/子弹误判为植物）
         """
+        _, bank_bottom = self.layout.pt(0, 180)
         yolo_threats = {}
         plant_cells = set()
         covered = set()  # 被阳光/僵尸遮住的格子：边缘密度高不代表有植物
@@ -435,6 +465,9 @@ class PerceptionEngine:
                     covered.add((r_c, c_c))
             if cls_id in (0, 5):  # sun / coin
                 kind = "sun" if cls_id == 0 else "coin"
+                # 实测：真阳光置信度 0.78~0.97；0.6 以下多是向日葵脸、卡槽栏图标等误检；卡槽栏以上不可能有掉落物
+                if conf < 0.6 or cy < bank_bottom:
+                    continue
                 if all(abs(d.px - cx) > 50 or abs(d.py - cy) > 50 for d in state.drops):
                     state.drops.insert(0, DropItem(kind, cx, cy, round(conf, 3)))
             elif cls_id in (1, 3, 4):  # zombie / balloon_zombie / heavy_zombie

@@ -38,6 +38,8 @@ class DropItem:
     px: int
     py: int
     area: float
+    settled: bool = True     # 已落地（与上一帧位置基本相同）
+    vy: float = 0.0          # 下落速度（像素/秒，现实时间）；点击时用来预判位置
 
 
 @dataclass

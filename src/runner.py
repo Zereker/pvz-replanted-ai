@@ -58,6 +58,8 @@ def main():
     round_recorded = False   # 本局胜负是否已记录
     battle_setup_done = False  # 本局是否已完成开局设置（关卡号、倍速）
     last_setup_try = 0.0
+    last_sun = None
+    t_capture = time.time()
 
     def end_round(result: str):
         nonlocal round_stats, round_recorded
@@ -65,8 +67,10 @@ def main():
             return
         dur = round(time.time() - round_stats["start"], 1)
         telemetry.log_round(result, level=round_stats["level"], speed=strategy.speed, duration_s=dur,
-                            plants=round_stats["plants"], collects=round_stats["collects"])
-        print(f"{'🏆 本局胜利' if result == 'win' else '💀 本局失败'}（{round_stats['level'] or '关卡未知'}）：用时 {dur}s，种植 {round_stats['plants']} 次，收集 {round_stats['collects']} 次", flush=True)
+                            plants=round_stats["plants"], collects=round_stats["collects"],
+                            sun_gained=round_stats["sun_gained"])
+        print(f"{'🏆 本局胜利' if result == 'win' else '💀 本局失败'}（{round_stats['level'] or '关卡未知'}）：用时 {dur}s，"
+              f"种植 {round_stats['plants']} 次，点击阳光 {round_stats['collects']} 次，实际收到约 {round_stats['sun_gained']} 个", flush=True)
         round_recorded = True
         round_stats = None
     last_activate = 0.0
@@ -100,6 +104,7 @@ def main():
 
             try:
                 mon = {"left": win["x"], "top": win["y"], "width": win["w"], "height": win["h"]}
+                t_capture = time.time()
                 raw_bgra = np.array(sct.grab(mon))
                 bgr = cv2.cvtColor(raw_bgra, cv2.COLOR_BGRA2BGR)
             except Exception:
@@ -120,7 +125,8 @@ def main():
                 round_reviewed = False
                 non_battle_ticks = 0
                 if round_stats is None:
-                    round_stats = {"start": time.time(), "plants": 0, "collects": 0, "level": None}
+                    round_stats = {"start": time.time(), "plants": 0, "collects": 0, "sun_gained": 0, "level": None}
+                    last_sun = None
                     round_recorded = False
                     battle_setup_done = False
                     strategy.reset_round()
@@ -190,6 +196,27 @@ def main():
                     if state.screen != "PLANT_SELECT":
                         strategy.set_slot_roles({})  # 下一局可能换了卡组，旧角色作废（选卡页会重新设定）
                         strategy.slot_cards = {}
+
+            # 先把场上的阳光一次点完（每次点击几十毫秒），再做种植决策：捡阳光不和种植抢同一帧
+            if state.screen == "IN_BATTLE" and state.drops:
+                clicked = 0
+                for d in sorted(state.drops, key=lambda d: not d.settled):
+                    if strategy._is_recent(d.px, d.py, state.timestamp):
+                        continue
+                    lead = 0 if d.settled else min(d.vy * (time.time() - t_capture + 0.03), 200.0 * scale_y)
+                    lx, ly = to_logic(d.px, int(d.py + lead))
+                    real_click(lx, ly, 0.03)
+                    strategy.recent_clicks.append((state.timestamp, d.px, d.py))
+                    clicked += 1
+                    if clicked >= 6:
+                        break
+                if round_stats is not None:
+                    round_stats["collects"] += clicked
+            # 收集率统计：阳光数上涨（按 25 一个折算）
+            if state.screen == "IN_BATTLE" and state.sun is not None and round_stats is not None:
+                if last_sun is not None and state.sun > last_sun:
+                    round_stats["sun_gained"] += (state.sun - last_sun) // 25
+                last_sun = state.sun
 
             action = strategy.decide(state)
 

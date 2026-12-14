@@ -442,6 +442,8 @@ class StrategyEngine:
     def _collect(self, state: GameState) -> Action:
         """收集掉落物（优先阳光，其次礼盒/金币）"""
         for d in state.drops:
+            if not d.settled:
+                continue  # 正在下落：等它落地再点
             if not self._is_recent(d.px, d.py, state.timestamp):
                 self.recent_clicks.append((state.timestamp, d.px, d.py))
                 return Action("COLLECT_DROP", px=d.px, py=d.py, reason=f"收集掉落物:{d.kind}")
