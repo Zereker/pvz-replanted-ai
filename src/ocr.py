@@ -80,6 +80,26 @@ def read_level(bgr: np.ndarray) -> Optional[Tuple[int, int]]:
         hit = parse_level(joined)
         if hit:
             return hit
+        # 第三步：花体"1"常和"卡"粘连被吞掉（"关卡-4"）。跳过"关卡"两个字，只裁数字部分，
+        # 换几个起点和放大倍数识别，多数一致才采信（读错关卡比读不出更糟）
+        votes: dict = {}
+        for off in (1.6, 1.7, 1.8):
+            dx1 = int(bx1 / k1 + bh * off)
+            dx2 = min(roi.shape[1], int(bx2 / k1 + bh * 0.8))
+            if dx2 - dx1 < bh:
+                continue
+            for k in (3.0, 4.0):
+                digits = _yellow_text(roi[cy1:cy2, dx1:dx2], k * 900.0 / h)
+                digits = cv2.copyMakeBorder(digits, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+                for t, _, _ in read_text(digits):
+                    m = re.fullmatch(r"([1-6])[-–—~](10|[1-9])", t.replace(" ", ""))
+                    if m:
+                        key = (int(m.group(1)), int(m.group(2)))
+                        votes[key] = votes.get(key, 0) + 1
+        if votes:
+            best, n = max(votes.items(), key=lambda kv: kv[1])
+            if n >= 2 and n > sum(votes.values()) - n:
+                return best
     return None
 
 

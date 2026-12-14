@@ -162,7 +162,7 @@ def main():
                 non_battle_ticks = 0
                 if round_stats is None:
                     round_stats = {"start": time.time(), "plants": 0, "collects": 0, "sun_gained": 0, "level": None,
-                                   "speed_clicks": 0}
+                                   "speed_clicks": 0, "level_tries": 0}
                     last_sun = None
                     round_recorded = False
                     battle_setup_done = False
@@ -172,6 +172,11 @@ def main():
                     last_setup_try = time.time()
                     if round_stats["level"] is None:
                         lv = read_level(bgr)
+                        round_stats["level_tries"] += 1
+                        if lv is None and round_stats["level_tries"] >= 10 and strategy.level is not None:
+                            # 连续 10 次读不出：沿用上一局通关后推断的下一关（OCR 每次几百毫秒，不能一直重试拖慢战斗）
+                            lv = (strategy.level.area, strategy.level.sub)
+                            print("🗺️  关卡号读不出，按上一局通关顺序推断", flush=True)
                         if lv:
                             round_stats["level"] = f"{lv[0]}-{lv[1]}"
                             strategy.level = level_info(*lv)
