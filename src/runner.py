@@ -17,17 +17,21 @@ ROOT_DIR = os.path.dirname(V3_DIR)
 sys.path.insert(0, ROOT_DIR)
 sys.path.insert(0, V3_DIR)
 
-from detect_window import find_pvz_window
+from detect_window import find_pvz_window, is_frontmost
+from layout import BANK_STRIP, CONFIRM_YES, LETS_ROCK
+from levels import level_info
+from ocr import read_level, read_speed
 from perception import PerceptionEngine
-from strategy import StrategyEngine
+from strategy import CHOOSER_ROLES, StrategyEngine, deck_for
 from telemetry import TelemetryLogger
 from ai_brain import AIBrain
+
+TARGET_SPEED = float(os.environ.get("PVZ_SPEED", "2.5"))  # 游戏内倍速档位：1.0 / 1.5 / 2.0 / 2.5
 
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.01
 
 TMP_SHOT = os.path.join(V3_DIR, "_v3_shot.png")
-
 
 def real_click(x: int, y: int, hold: float = 0.05):
     pyautogui.moveTo(x, y)
@@ -46,6 +50,26 @@ def main():
     stuck_select_count = 0
     slots_classified = False
     was_in_battle = False
+    round_reviewed = False   # 本局是否已复盘过（每局只复盘一次，防止重复调用 Gemini）
+    non_battle_ticks = 0     # 连续非战斗帧数，用于过滤战斗中单帧误判
+    slot_future = None       # 后台认卡请求
+    last_identify = 0.0      # 上次用卡牌图库识别卡槽的时间
+    round_stats = None       # 本局统计：开始时间、种植/收集次数；None 表示当前不在一局中
+    round_recorded = False   # 本局胜负是否已记录
+    battle_setup_done = False  # 本局是否已完成开局设置（关卡号、倍速）
+    last_setup_try = 0.0
+
+    def end_round(result: str):
+        nonlocal round_stats, round_recorded
+        if round_recorded or round_stats is None:
+            return
+        dur = round(time.time() - round_stats["start"], 1)
+        telemetry.log_round(result, level=round_stats["level"], speed=strategy.speed, duration_s=dur,
+                            plants=round_stats["plants"], collects=round_stats["collects"])
+        print(f"{'🏆 本局胜利' if result == 'win' else '💀 本局失败'}（{round_stats['level'] or '关卡未知'}）：用时 {dur}s，种植 {round_stats['plants']} 次，收集 {round_stats['collects']} 次", flush=True)
+        round_recorded = True
+        round_stats = None
+    last_activate = 0.0
 
     print("=" * 62)
     print("  🧠 PvZ Replanted V4（本地小脑 + Gemini Flash AI 大脑）已启动！")
@@ -65,6 +89,15 @@ def main():
                 time.sleep(5.0)
                 continue
 
+            # 游戏窗口被遮挡时，截到的是别的窗口，点击也会点到别的应用上：先切回游戏并跳过本轮
+            if not is_frontmost(win["window_id"]):
+                if time.time() - last_activate > 3.0:
+                    print("🪟 游戏窗口不在最前面，切回游戏，本轮不截图不点击", flush=True)
+                    subprocess.run(["osascript", "-e", 'tell application "PvZ Replanted" to activate'], check=False)
+                    last_activate = time.time()
+                time.sleep(0.5)
+                continue
+
             try:
                 mon = {"left": win["x"], "top": win["y"], "width": win["w"], "height": win["h"]}
                 raw_bgra = np.array(sct.grab(mon))
@@ -79,37 +112,94 @@ def main():
             def to_logic(px: int, py: int):
                 return win["x"] + int(px / scale_x), win["y"] + int(py / scale_y)
 
-            state = perception.perceive(bgr, scale_x=scale_x)
+            state = perception.perceive(bgr)
 
             # 刚进入战斗时，调 1 次 Gemini Flash 识别顶部 10 张卡的角色标签
             if state.screen == "IN_BATTLE":
                 was_in_battle = True
-                if not slots_classified and brain.enabled():
-                    print("🧠 刚进入战斗，呼叫 Gemini AI 识别顶部 10 张卡槽角色...", flush=True)
-                    roles = brain.classify_slots(bgr)
-                    if roles:
+                round_reviewed = False
+                non_battle_ticks = 0
+                if round_stats is None:
+                    round_stats = {"start": time.time(), "plants": 0, "collects": 0, "level": None}
+                    round_recorded = False
+                    battle_setup_done = False
+                    strategy.reset_round()
+                # 开局设置（每局一次，失败则下一帧重试）：读关卡号、把游戏调到目标倍速
+                if not battle_setup_done and time.time() - last_setup_try > 2.0:
+                    last_setup_try = time.time()
+                    if round_stats["level"] is None:
+                        lv = read_level(bgr)
+                        if lv:
+                            round_stats["level"] = f"{lv[0]}-{lv[1]}"
+                            strategy.level = level_info(*lv)
+                            li = strategy.level
+                            print(f"🗺️  关卡 {li.name}：{li.scene}{'（夜）' if li.night else ''} {li.rows} 行"
+                                  f"{'，特殊关 ' + li.special if li.special else ''}", flush=True)
+                    sp = read_speed(bgr)
+                    if sp and abs(sp[0] - TARGET_SPEED) > 0.01:
+                        lx, ly = to_logic(*sp[1])
+                        real_click(lx, ly, 0.05)  # 每次点击升一档，下次设置时再读数确认
+                        print(f"⏩ 游戏倍速 {sp[0]}x -> 目标 {TARGET_SPEED}x", flush=True)
+                        last_setup_try = time.time() - 1.4  # 尽快复读
+                    elif sp:
+                        strategy.speed = sp[0]
+                    battle_setup_done = round_stats["level"] is not None and sp is not None \
+                        and abs(sp[0] - TARGET_SPEED) <= 0.01
+                # 用卡牌图库补认还没认出的卡槽（开局 + 每 5 秒一次）。已认出的不覆盖：
+                # 选卡页上的卡片是亮的、最准；战斗中冷却变灰的卡偶尔会被认错
+                if not slots_classified or time.time() - last_identify > 5.0:
+                    last_identify = time.time()
+                    bar = perception.identify_bar_cards(bgr)
+                    roles = dict(strategy.slot_roles)
+                    for i, rc in enumerate(bar):
+                        if rc is not None and i not in roles:
+                            roles[i] = CHOOSER_ROLES.get(rc, "attacker")
+                            strategy.slot_cards[i] = rc
+                    if roles != strategy.slot_roles:
                         strategy.set_slot_roles(roles)
-                        print("🧠 AI 认卡完成:", roles, flush=True)
-                    slots_classified = True
-                    stuck_select_count = 0
-            elif state.screen in ("PLANT_SELECT", "LEVEL_SELECT", "MAIN_MENU", "OTHER_UI"):
-                if was_in_battle and state.screen == "OTHER_UI" and brain.enabled() and float(bgr.mean()) > 18.0:
-                    print("📝 检测到对局结束，呼叫 Gemini AI 自动复盘本局经验...", flush=True)
-                    brain.learn_from_round(bgr, "刚从战斗界面退出，可能是过关或失败")
+                        print(f"🃏 卡槽识别: {bar} -> 角色 {roles}", flush=True)
+                    if not slots_classified:
+                        slots_classified = True
+                        stuck_select_count = 0
+                        if not roles and brain.enabled():
+                            # 图库认不出时才退回 Gemini：后台认卡，结果返回前策略层暂停种植
+                            print("🧠 图库未能识别卡槽，后台呼叫 Gemini AI 识别...", flush=True)
+                            slot_future = brain.submit(brain.classify_slots, bgr.copy(), perception.layout.rect(BANK_STRIP))
+                            strategy.roles_pending = True
+            else:
+                non_battle_ticks += 1
+            if slot_future is not None and slot_future.done():
+                roles = slot_future.result()  # classify_slots 内部已吞掉异常，失败时返回 {}
+                strategy.set_slot_roles(roles)
+                strategy.roles_pending = False
+                slot_future = None
+                print("🧠 AI 认卡完成:" if roles else "⚠️  AI 认卡失败，按默认角色种植", roles, flush=True)
+            if state.screen in ("PLANT_SELECT", "LEVEL_SELECT", "MAIN_MENU", "OTHER_UI"):
+                # 连续 3 帧以上不在战斗才算对局结束，避免 HUD 被遮挡的单帧误判触发复盘
+                if (was_in_battle and state.screen == "OTHER_UI" and non_battle_ticks >= 3
+                        and not round_reviewed and brain.enabled() and float(bgr.mean()) > 18.0):
+                    print("📝 检测到对局结束，后台呼叫 Gemini AI 自动复盘本局经验...", flush=True)
+                    brain.submit(brain.learn_from_round, bgr.copy(), "刚从战斗界面退出，可能是过关或失败")
+                    round_reviewed = True
                     was_in_battle = False
                 if state.screen in ("PLANT_SELECT", "LEVEL_SELECT", "MAIN_MENU"):
                     slots_classified = False
                     was_in_battle = False
+                    slot_future = None
+                    strategy.roles_pending = False
+                    if state.screen != "PLANT_SELECT":
+                        strategy.set_slot_roles({})  # 下一局可能换了卡组，旧角色作废（选卡页会重新设定）
+                        strategy.slot_cards = {}
 
             action = strategy.decide(state)
 
             if action.kind != "NOOP":
                 telemetry.log_event(state, action.kind, action.reason)
                 overlay = perception.render_overlay(bgr, state)
-                telemetry.maybe_save_snapshot(state, overlay)
+                telemetry.maybe_save_snapshot(state, overlay, raw=bgr)
 
             if action.kind == "CLICK_MAIN_START":
-                hit = perception.find_template(bgr, perception.tpl_start, 0.78)
+                hit = perception.screen_hit
                 if hit:
                     lx, ly = to_logic(hit[0], hit[1])
                     print(f"🏠 {action.reason}", flush=True)
@@ -117,7 +207,7 @@ def main():
                     time.sleep(1.5)
 
             elif action.kind == "CLICK_LEVEL_START":
-                hit = perception.find_template(bgr, perception.tpl_level_start, 0.75)
+                hit = perception.screen_hit
                 if hit:
                     lx, ly = to_logic(hit[0], hit[1])
                     print(f"🗺️  {action.reason}", flush=True)
@@ -126,9 +216,11 @@ def main():
 
             elif action.kind == "CLICK_TRY_AGAIN":
                 print(f"💀 {action.reason}", flush=True)
-                if brain.enabled():
-                    brain.learn_from_round(bgr, "本局游戏结束失败，请总结选卡或布阵教训")
-                hit = perception.find_template(bgr, perception.tpl_try_again, 0.78)
+                end_round("lose")
+                if brain.enabled() and not round_reviewed:
+                    brain.submit(brain.learn_from_round, bgr.copy(), "本局游戏结束失败，请总结选卡或布阵教训")
+                round_reviewed = True
+                hit = perception.screen_hit
                 if hit:
                     lx, ly = to_logic(hit[0], hit[1])
                     real_click(lx, ly, 0.08)
@@ -136,8 +228,16 @@ def main():
                 was_in_battle = False
                 time.sleep(2.0)
 
+            elif action.kind == "CLICK_CONTINUE_GAME":
+                hit = perception.screen_hit
+                if hit:
+                    lx, ly = to_logic(hit[0], hit[1])
+                    print(f"▶️  {action.reason}", flush=True)
+                    real_click(lx, ly)
+                    time.sleep(1.5)
+
             elif action.kind == "CLICK_RESUME":
-                hit = perception.find_template(bgr, perception.tpl_resume, 0.78)
+                hit = perception.screen_hit
                 if hit:
                     lx, ly = to_logic(hit[0], hit[1])
                     print(f"⏸️  {action.reason}", flush=True)
@@ -160,24 +260,37 @@ def main():
                 # 先确保游戏窗口处于前台激活状态，防止点击被吞
                 subprocess.run(["osascript", "-e", 'tell application "PvZ Replanted" to activate'], check=False)
                 time.sleep(0.25)
-                # 优先由 Gemini AI 看右侧僵尸阵容与地形动态选卡，失败则回退默认全能 10 卡
+                # 先清空顶部卡槽栏（点第 1 格，后面的卡会依次左移），保证"选卡顺序 = 卡槽顺序"
+                sx0, sy0 = perception.slot_px(0)
+                lx, ly = to_logic(sx0, sy0)
+                for _ in range(10):
+                    real_click(lx, ly, 0.04)
+                    time.sleep(0.15)
+                time.sleep(0.4)
+                # 优先由 Gemini AI 看右侧僵尸阵容与地形动态选卡，失败则回退默认阵容
                 ai_picks = brain.choose_cards(bgr) if brain.enabled() else []
-                picks = ai_picks if ai_picks else [(1, 1), (0, 1), (1, 0), (2, 0), (3, 1), (0, 5), (0, 7), (2, 2), (0, 3), (0, 2)]
+                picks = ai_picks if ai_picks else deck_for(strategy.level)
                 for pr, pc in picks:
-                    rx = 0.056 + (0.420 - 0.056) * pc / 7
-                    ry = 0.305 + (0.875 - 0.305) * pr / 5
-                    lx, ly = to_logic(int(w * rx), int(h * ry))
+                    lx, ly = to_logic(*perception.chooser_px(pr, pc))
                     real_click(lx, ly, 0.06)
                     time.sleep(0.18)
-                time.sleep(0.5)
+                time.sleep(0.8)
+                # 选完后重新截图，把顶部卡槽与选卡网格做图像匹配，认出每个卡槽是什么植物
+                # （戴夫强制选卡的关卡里，卡槽顺序和点击顺序不一致，不能按点击顺序推断）
+                after = cv2.cvtColor(np.array(sct.grab(mon)), cv2.COLOR_BGRA2BGR)
+                bar = perception.identify_bar_cards(after)
+                roles = {i: CHOOSER_ROLES.get(rc, "attacker") for i, rc in enumerate(bar) if rc is not None}
+                strategy.set_slot_roles(roles)
+                strategy.slot_cards = {i: rc for i, rc in enumerate(bar) if rc is not None}
+                print(f"🃏 卡槽识别: {bar} -> 角色 {roles}", flush=True)
                 # 点击底部【躁起来吧！】按钮
-                for rx_btn, ry_btn in ((0.232, 0.950), (0.256, 0.955)):
-                    lx, ly = to_logic(int(w * rx_btn), int(h * ry_btn))
+                for bx, by in LETS_ROCK:
+                    lx, ly = to_logic(*perception.layout.chooser_pt(bx, by))
                     real_click(lx, ly, 0.08)
                     time.sleep(0.3)
                 # 兜底：若弹出“不使用水生植物/向日葵”警告框，自动点左侧【是】
                 time.sleep(0.4)
-                lx, ly = to_logic(int(w * 0.422), int(h * 0.648))
+                lx, ly = to_logic(*perception.layout.chooser_pt(*CONFIRM_YES))
                 real_click(lx, ly, 0.06)
                 time.sleep(1.5)
 
@@ -203,15 +316,30 @@ def main():
                     time.sleep(0.25)
                 time.sleep(1.0)
 
+            elif action.kind == "COLLECT_AWARD":
+                lx, ly = to_logic(action.px, action.py)
+                print(f"🎁 {action.reason} @ ({lx}, {ly})", flush=True)
+                real_click(lx, ly, 0.08)
+                if strategy.level is not None and strategy.level.level < 50:
+                    nxt = strategy.level.level + 1
+                    strategy.level = level_info((nxt - 1) // 10 + 1, (nxt - 1) % 10 + 1)  # 下一局选卡时用
+                end_round("win")
+                if brain.enabled() and not round_reviewed:
+                    brain.submit(brain.learn_from_round, bgr.copy(), "本局获胜通关，请总结做得好的选卡或布阵经验")
+                    round_reviewed = True
+                time.sleep(2.0)
+
             elif action.kind == "COLLECT_DROP":
                 lx, ly = to_logic(action.px, action.py)
                 print(f"✨ {action.reason} @ ({lx}, {ly})", flush=True)
                 real_click(lx, ly, 0.05)
+                if round_stats is not None:
+                    round_stats["collects"] += 1
 
             elif action.kind == "PLANT":
-                if time.time() - last_plant_time >= 1.0:
-                    sx, sy = perception.slot_px(w, h, action.slot_idx)
-                    gx, gy = perception.grid_px(w, h, action.row, action.col)
+                if time.time() - last_plant_time >= 1.0 / strategy.speed:
+                    sx, sy = perception.slot_px(action.slot_idx)
+                    gx, gy = perception.grid_px(action.row, action.col)
                     slx, sly = to_logic(sx, sy)
                     glx, gly = to_logic(gx, gy)
                     real_click(slx, sly, 0.05)
@@ -221,9 +349,11 @@ def main():
                     # 右键释放，防止未种成功时手里一直粘着植物导致无法捡阳光
                     pyautogui.rightClick(glx, gly)
                     last_plant_time = time.time()
+                    if round_stats is not None:
+                        round_stats["plants"] += 1
                     print(f"🌱 {action.reason}: 卡槽 {action.slot_idx + 1} -> ({action.row + 1}, {action.col + 1})", flush=True)
 
-            time.sleep(0.22)
+            time.sleep(0.08)
     except pyautogui.FailSafeException:
         print("\n🛑 鼠标移至左上角，V3 机器人已安全停止。")
     except KeyboardInterrupt:

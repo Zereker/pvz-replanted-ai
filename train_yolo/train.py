@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 步骤 2：一键训练专属 PvZ Replanted YOLOv8n 模型（支持 Apple Silicon MPS 加速）
-训完自动把最优权重复制到 models/pvz_yolov8n.pt，供 v3/perception.py 自动加载。
+训完自动把最优权重复制到 models/pvz_yolov8n.pt，供 src/perception.py 自动加载。
 """
 import os
 import shutil

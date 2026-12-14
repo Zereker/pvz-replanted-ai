@@ -6,3 +6,5 @@ pyobjc-framework-Quartz
 ultralytics
 gymnasium
 stable-baselines3
+sb3-contrib
+rapidocr_onnxruntime

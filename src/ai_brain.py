@@ -4,13 +4,17 @@ V4 多模态 AI 大脑（Gemini Flash Vision）：
 按需介入（卡死脱困 / 未知弹窗识别 / 战局判断），输入当前游戏窗口截图，
 直接输出结构化 JSON 点击指令（相对窗口坐标 rx, ry）。
 零额外依赖，仅使用 Python 标准库 urllib + base64。
+战斗中的调用用 submit() 放到后台线程执行，主循环不会被网络请求卡住。
 """
 import base64
 import json
 import os
 import urllib.request
+from concurrent.futures import Future, ThreadPoolExecutor
 import cv2
 import numpy as np
+
+ROLES = {"sunflower", "attacker", "defender", "aquatic", "emergency", "utility"}
 
 
 def _load_env(env_path: str) -> dict:
@@ -33,6 +37,39 @@ class AIBrain:
         self.endpoint = (
             f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         )
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gemini")
+
+    def submit(self, fn, *args) -> Future:
+        """在后台线程执行 AIBrain 的方法（如 classify_slots / learn_from_round），立即返回 Future"""
+        return self._pool.submit(fn, *args)
+
+    @staticmethod
+    def _encode(img: np.ndarray, width: int, quality: int) -> str:
+        small = cv2.resize(img, (width, max(1, int(width * img.shape[0] / max(1, img.shape[1])))))
+        ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if not ok:
+            raise ValueError("图片编码失败")
+        return base64.b64encode(buf.tobytes()).decode("ascii")
+
+    def _generate(self, prompt: str, b64: str, temperature: float = 0.1, timeout: float = 15.0) -> dict:
+        """发送 文本+图片 给 Gemini，返回解析后的 JSON 对象；失败抛异常"""
+        payload = {
+            "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/jpeg", "data": b64}}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "temperature": temperature,
+                "thinkingConfig": {"thinkingBudget": 0},
+            },
+        }
+        req = urllib.request.Request(
+            self.endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-goog-api-key": self.api_key},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return json.loads(data["candidates"][0]["content"]["parts"][0]["text"])
 
     def enabled(self) -> bool:
         return bool(self.api_key)
@@ -44,14 +81,6 @@ class AIBrain:
         """
         if not self.enabled():
             return {"action": "NONE", "reason": "未配置 GEMINI_API_KEY"}
-
-        h, w = bgr.shape[:2]
-        small = cv2.resize(bgr, (640, int(640 * h / w)))
-        ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-        if not ok:
-            return {"action": "NONE", "reason": "图片编码失败"}
-        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-
         prompt = (
             "你正在操控《植物大战僵尸：重植版》(PvZ Replanted) 窗口画面。\n"
             f"当前程序状态提示：{context}\n"
@@ -61,58 +90,31 @@ class AIBrain:
             "只返回严格 JSON，格式如下：\n"
             '{"screen_desc": "简短中文描述", "action": "CLICK" 或 "NONE", "rx": 0.5, "ry": 0.5, "reason": "点击原因"}'
         )
-
-        payload = {
-            "contents": [
-                {
-                    "parts": [
-                        {"text": prompt},
-                        {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
-                    ]
-                }
-            ],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "temperature": 0.1,
-                "thinkingConfig": {"thinkingBudget": 0},
-            },
-        }
-
-        req = urllib.request.Request(
-            self.endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "X-goog-api-key": self.api_key,
-            },
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            return json.loads(text)
+            res = self._generate(prompt, self._encode(bgr, 640, 70))
+            if res.get("action") == "CLICK":
+                rx, ry = float(res["rx"]), float(res["ry"])
+                if not (0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0):
+                    return {"action": "NONE", "reason": f"AI 返回的坐标越界: {rx}, {ry}"}
+            return res
         except Exception as e:
             return {"action": "NONE", "reason": f"AI 调用失败: {e}"}
 
-    def classify_slots(self, bgr: np.ndarray) -> dict:
+    def classify_slots(self, bgr: np.ndarray, rect=None) -> dict:
         """
         开局裁剪顶部 10 张卡槽栏发给 Gemini Flash，一次性识别每张卡的角色：
           sunflower | attacker | defender | aquatic | emergency | utility
-        返回: {"0": "sunflower", "1": "defender", ...}
+        返回: {0: "sunflower", 1: "defender", ...}
         """
         if not self.enabled():
             return {}
-
-        h, w = bgr.shape[:2]
-        # 只裁剪顶部卡槽栏区域，图片极小、传输极快
-        strip = bgr[int(h * 0.04):int(h * 0.19), int(w * 0.09):int(w * 0.65)]
-        small = cv2.resize(strip, (720, int(720 * strip.shape[0] / max(1, strip.shape[1]))))
-        ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        if not ok:
-            return {}
-        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-
+        # 只裁剪顶部卡槽栏区域（rect 由 layout 计算），图片极小、传输极快
+        if rect is not None:
+            x1, y1, x2, y2 = rect
+            strip = bgr[max(0, y1):y2, max(0, x1):x2]
+        else:
+            h, w = bgr.shape[:2]
+            strip = bgr[int(h * 0.04):int(h * 0.19), int(w * 0.08):int(w * 0.69)]
         prompt = (
             "这是《植物大战僵尸：重植版》顶部从左到右共 10 个植物卡槽（索引 0 到 9）。\n"
             "请识别每个卡槽里的植物，并将其归类为以下 6 种角色之一：\n"
@@ -125,38 +127,12 @@ class AIBrain:
             "只返回严格 JSON，键为字符串 '0'..'9'，值为上述 6 种角色之一，例如：\n"
             '{"0": "sunflower", "1": "attacker", "2": "defender", "3": "aquatic", "4": "emergency", "5": "attacker", "6": "attacker", "7": "utility", "8": "attacker", "9": "attacker"}'
         )
-
-        payload = {
-            "contents": [
-                {
-                    "parts": [
-                        {"text": prompt},
-                        {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
-                    ]
-                }
-            ],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "temperature": 0.1,
-                "thinkingConfig": {"thinkingBudget": 0},
-            },
-        }
-
-        req = urllib.request.Request(
-            self.endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "X-goog-api-key": self.api_key,
-            },
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(text)
-            return {int(k): str(v) for k, v in parsed.items() if str(k).isdigit()}
+            parsed = self._generate(prompt, self._encode(strip, 720, 80))
+            return {
+                int(k): str(v) for k, v in parsed.items()
+                if str(k).isdigit() and 0 <= int(k) <= 9 and str(v) in ROLES
+            }
         except Exception as e:
             print(f"⚠️  AI 认卡失败: {e}", flush=True)
             return {}
@@ -164,61 +140,29 @@ class AIBrain:
     def choose_cards(self, bgr: np.ndarray) -> list:
         """
         在选卡界面让 Gemini Flash 看右侧僵尸阵容与地图类型（白天/黑夜/泳池/浓雾/屋顶），
-        返回最适合本关的 10 张植物网格坐标 [[row, col], ...] (row 0..5, col 0..7)。
+        返回最适合本关的 10 张植物网格坐标 [(row, col), ...] (row 0..5, col 0..7)。
         """
         if not self.enabled():
             return []
-
-        h, w = bgr.shape[:2]
-        small = cv2.resize(bgr, (720, int(720 * h / w)))
-        ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-        if not ok:
-            return []
-        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-
         prompt = (
             "这是《植物大战僵尸：重植版》的选卡界面。左侧是 6 行 8 列的植物选择网格（行 0~5，列 0~7），"
             "右侧展示了本关的僵尸阵容和地形（白天/黑夜/泳池/浓雾/屋顶）。\n"
             "请根据右侧僵尸和地形，挑选最多 10 张最克制本关的植物（注意：夜晚/浓雾必选阳光菇(1,1)和路灯花(3,1)，"
             "泳池必选睡莲(2,0)，有气球僵尸可选三叶草(3,3)或仙人掌(3,2)，还要搭配主力输出如寒冰(0,5)/双发(0,7)/三线(2,2)、"
-            "防御坚果(0,3)和救急樱桃炸弹(0,2)）。跳过顶部已经被选中的植物。\n"
+            "防御坚果(0,3)和救急樱桃炸弹(0,2)）。顶部卡槽会先被清空，请给出完整的选卡列表，按重要性排序。\n"
             f"{self._load_lessons_text()}"
             '只返回严格 JSON：{"picks": [[1,1], [0,1], [2,0], ...], "reason": "简短选卡思路"}'
         )
-
-        payload = {
-            "contents": [
-                {
-                    "parts": [
-                        {"text": prompt},
-                        {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
-                    ]
-                }
-            ],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "temperature": 0.1,
-                "thinkingConfig": {"thinkingBudget": 0},
-            },
-        }
-
-        req = urllib.request.Request(
-            self.endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "X-goog-api-key": self.api_key,
-            },
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(text)
-            picks = parsed.get("picks", [])
+            parsed = self._generate(prompt, self._encode(bgr, 720, 75))
+            picks = []
+            for p in parsed.get("picks", []):
+                if len(p) == 2 and 0 <= int(p[0]) <= 5 and 0 <= int(p[1]) <= 7:
+                    rc = (int(p[0]), int(p[1]))
+                    if rc not in picks:  # 重复点击同一张卡会把它取消选中
+                        picks.append(rc)
             print(f"🧠 AI 选卡思路: {parsed.get('reason', '')} -> {picks}", flush=True)
-            return [(int(p[0]), int(p[1])) for p in picks if len(p) == 2 and 0 <= int(p[0]) <= 5 and 0 <= int(p[1]) <= 7]
+            return picks[:10]
         except Exception as e:
             print(f"⚠️  AI 选卡失败，回退默认阵容: {e}", flush=True)
             return []
@@ -226,56 +170,46 @@ class AIBrain:
     def _lessons_path(self) -> str:
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "lessons.json")
 
-    def _load_lessons_text(self) -> str:
+    def _read_lessons(self) -> list:
         p = self._lessons_path()
         if not os.path.exists(p):
-            return ""
+            return []
         try:
-            items = json.load(open(p, "r", encoding="utf-8"))
-            if not items:
-                return ""
-            joined = "\n".join(f"- {x}" for x in items[-8:])
-            return f"【历史对局复盘经验，请务必参考】：\n{joined}\n"
+            with open(p, "r", encoding="utf-8") as f:
+                items = json.load(f)
+            return items if isinstance(items, list) else []
         except Exception:
+            return []
+
+    def _load_lessons_text(self) -> str:
+        items = self._read_lessons()
+        if not items:
             return ""
+        joined = "\n".join(f"- {x}" for x in items[-8:])
+        return f"【历史对局复盘经验，请务必参考】：\n{joined}\n"
 
     def learn_from_round(self, bgr: np.ndarray, outcome_hint: str = "") -> str:
         """每局结束自动复盘：让 Gemini 看终局画面总结 1 条具体教训，写入 logs/lessons.json 供下局进化"""
         if not self.enabled():
             return ""
-        h, w = bgr.shape[:2]
-        small = cv2.resize(bgr, (640, int(640 * h / w)))
-        ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-        if not ok:
-            return ""
-        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-
         prompt = (
             "这是一局《植物大战僵尸：重植版》刚结束时的画面。"
             f"提示：{outcome_hint}\n"
             "请用 1 句非常简短具体的中文，总结本局最值得下一局改进的选卡或布阵教训（30字以内）。\n"
             '只返回严格 JSON：{"lesson": "..."}'
         )
-        payload = {
-            "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/jpeg", "data": b64}}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2, "thinkingConfig": {"thinkingBudget": 0}},
-        }
-        req = urllib.request.Request(
-            self.endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "X-goog-api-key": self.api_key},
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            lesson = json.loads(data["candidates"][0]["content"]["parts"][0]["text"]).get("lesson", "").strip()
+            lesson = str(self._generate(prompt, self._encode(bgr, 640, 70), temperature=0.2).get("lesson", "")).strip()
             if lesson:
+                items = self._read_lessons()
+                if lesson not in items:
+                    items.append(lesson)
                 p = self._lessons_path()
                 os.makedirs(os.path.dirname(p), exist_ok=True)
-                items = json.load(open(p, "r", encoding="utf-8")) if os.path.exists(p) else []
-                items.append(lesson)
-                json.dump(items[-10:], open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+                tmp = p + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(items[-10:], f, ensure_ascii=False, indent=2)
+                os.replace(tmp, p)  # 原子替换，避免与读取方竞争读到半个文件
                 print(f"📚 本局复盘已沉淀进长期记忆: {lesson}", flush=True)
             return lesson
         except Exception as e:

@@ -1,0 +1,125 @@
+diff --git a/object/scene.cpp b/object/scene.cpp
+index bd370ad..15332ec 100644
+--- a/object/scene.cpp
++++ b/object/scene.cpp
+@@ -19,7 +19,8 @@ scene::scene(const scene& s) :
+     is_zombie_dance(s.is_zombie_dance),
+     is_future_enabled(s.is_future_enabled),
+     stop_spawn(s.stop_spawn),
+-    enable_split_pea_bug(s.enable_split_pea_bug)
++    enable_split_pea_bug(s.enable_split_pea_bug),
++    adventure(s.adventure)
+ {
+     memset(&plant_map, 0, sizeof(plant_map));
+ 
+diff --git a/object/scene.h b/object/scene.h
+index 146a5b0..a5b15e4 100644
+--- a/object/scene.h
++++ b/object/scene.h
+@@ -134,6 +134,7 @@ public:
+ 
+     bool stop_spawn;
+     bool enable_split_pea_bug;
++    bool adventure;  // 冒险模式：不刷生存模式特有的潜伏小队与夜间墓碑僵尸，刷怪表由外部设定
+ 
+     scene(scene_type t) : type(t),
+         rng(std::random_device()()),
+@@ -143,7 +144,8 @@ public:
+         is_zombie_dance(false),
+         is_future_enabled(false),
+         stop_spawn(false),
+-        enable_split_pea_bug(true) {}
++        enable_split_pea_bug(true),
++        adventure(false) {}
+ 
+     scene(const scene& s);
+ 
+diff --git a/pybind.cpp b/pybind.cpp
+index af08763..34788be 100644
+--- a/pybind.cpp
++++ b/pybind.cpp
+@@ -72,6 +72,22 @@ PYBIND11_MODULE(pvzemu, m) {
+         .def("plant",
+             (bool (world::*)(plant_type, unsigned int, unsigned int)) & world::plant)
+         .def("check_build", &world::check_build)
++        .def("set_sun", [](world& w, unsigned int s) { w.scene.sun.sun = s; })
++        .def("set_next_wave_countdown", [](world& w, unsigned int n) {
++            // 冒险模式第一波倒计时为 1800（ZOMBIE_COUNTDOWN_FIRST_WAVE），生存模式为 600
++            w.scene.spawn.countdown.next_wave = n;
++            w.scene.spawn.countdown.next_wave_initial = n;
++        })
++        .def("set_spawn_list", [](world& w, py::list waves) {
++            // waves: 每波一个僵尸类型整数列表（最多 20 波 × 50 只），不足处填空
++            for (size_t i = 0; i < w.scene.spawn.spawn_list.size(); i++) {
++                py::list wave = i < waves.size() ? waves[i].cast<py::list>() : py::list();
++                for (size_t j = 0; j < w.scene.spawn.spawn_list[i].size(); j++) {
++                    int t = j < wave.size() ? wave[j].cast<int>() : -1;
++                    w.scene.spawn.spawn_list[i][j] = t < 0 ? zombie_type::none : static_cast<zombie_type>(t);
++                }
++            }
++        })
+         .def("reset", (void (world::*)(void)) & world::reset)
+         .def("reset", (void (world::*)(scene_type)) & world::reset);
+ 
+@@ -222,6 +238,7 @@ PYBIND11_MODULE(pvzemu, m) {
+         .def_readwrite("is_future_enabled", &scene::is_future_enabled)
+         .def_readwrite("stop_spawn", &scene::stop_spawn)
+         .def_readwrite("enable_split_pea_bug", &scene::enable_split_pea_bug)
++        .def_readwrite("adventure", &scene::adventure)
+         .def(py::init<scene_type>())
+         .def("is_water_grid", &scene::is_water_grid)
+         .def("get_max_row", &scene::get_max_row)
+@@ -618,7 +635,7 @@ PYBIND11_MODULE(pvzemu, m) {
+         .def_readonly("eaten", &decltype(plant::countdown)::eaten)
+         .def_readonly("awake", &decltype(plant::countdown)::awake)
+         .def_readonly("effect", &decltype(plant::countdown)::effect)
+-        .def_readonly("dead", &decltype(plant::countdown)::dead)
++        .def_readonly("dead", &decltype(plant::countdown)::dead);
+ 
+     py::class_<decltype(plant::split_pea_attack_flags)>(m, "PlantSplitPeaAttackFlags")
+         .def_readonly("front", &decltype(plant::split_pea_attack_flags)::front)
+diff --git a/system/spawn.cpp b/system/spawn.cpp
+index 317ed3c..1591210 100644
+--- a/system/spawn.cpp
++++ b/system/spawn.cpp
+@@ -264,6 +264,9 @@ void spawn::night_lurking_spawn() {
+ }
+ 
+ void spawn::lurking_squad_update() {
++	if (scene.adventure) {
++		return;
++	}
+ 	if (data.countdown.lurking_squad == 0 || --data.countdown.lurking_squad != 0) {
+ 		return;
+ 	}
+@@ -387,7 +390,10 @@ void spawn::next_spawn_countdown_update() {
+ 		return;
+ 	} 
+ 	
+-	if (data.countdown.next_wave > 5 &&
++	// 原版开局 mZombieHealthToNextWave = -1，第一波之前不会因"场上僵尸血量低"提前出波；
++	// 这里阈值是无符号 0，需显式跳过第 0 波，否则开局 4 秒后就会把倒计时拉到 200
++	if (data.wave > 0 &&
++		data.countdown.next_wave > 5 &&
+ 		data.countdown.next_wave_initial - data.countdown.next_wave > 400 &&
+         data.countdown.next_wave > 200 &&
+ 		get_current_hp() <= data.hp.threshold)
+@@ -405,14 +411,16 @@ void spawn::next_spawn_countdown_update() {
+ 		return;
+ 	}
+ 
+-	if (scene.type == scene_type::night && data.wave == 19) {
++	if (scene.type == scene_type::night && data.wave == 19 && !scene.adventure) {
+ 		night_grave_spawn();
+ 	}
+ 
+ 	for (int i = 0; i < 50; i++) {
++		if (data.spawn_list[data.wave][i] == zombie_type::none) {
++			continue;  // 冒险模式的刷怪表不满 50 只，空槽跳过
++		}
+ 		zombie_factory.create(data.spawn_list[data.wave][i]);
+ 	}
+-	assert(scene.zombies.size() >= 50);
+ 
+ 	if (data.wave == MAX_WAVES - 1) {
+ 		data.countdown.lurking_squad = 200;

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
 步骤 1：使用 Gemini Flash 自动给本地战斗截图打 YOLO 标注框（AI 蒸馏标注）
-类别：
-  0: sun    (阳光)
-  1: zombie (各类僵尸)
-  2: plant  (草坪/水池上的植物)
+类别：0 sun / 1 zombie / 2 plant / 3 balloon_zombie / 4 heavy_zombie / 5 coin
+
+数据来源：src/logs/raw/raw_*IN_BATTLE*.png —— runner 保存的未经标注绘制的原始帧。
+不要用 src/logs/snap_*.png：那是叠加了圆圈/方框并缩放过的调试图，与运行时 YOLO 看到的画面不一致。
 自动切分为 dataset/images/{train,val} 和 dataset/labels/{train,val}，并生成 dataset.yaml。
 """
 import base64
@@ -17,8 +17,8 @@ import urllib.request
 import cv2
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-V3_ENV = os.path.join(BASE_DIR, "v3", ".env")
-SRC_GLOB = os.path.join(BASE_DIR, "v3", "logs", "snap_*IN_BATTLE*.png")
+V3_ENV = os.path.join(BASE_DIR, "src", ".env")
+SRC_GLOB = os.path.join(BASE_DIR, "src", "logs", "raw", "raw_*IN_BATTLE*.png")
 DS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset")
 
 CLASS_MAP = {
@@ -97,6 +97,12 @@ def main():
     api_key = load_key()
     assert api_key, "未找到 GEMINI_API_KEY"
     imgs = sorted(glob.glob(SRC_GLOB))
+    assert imgs, f"未找到原始战斗帧 {SRC_GLOB}，请先运行 src/runner.py 打几局收集数据"
+    stale = glob.glob(os.path.join(DS_DIR, "images", "*", "snap_*"))
+    assert not stale, (
+        f"dataset 里还有 {len(stale)} 张旧的带标注调试图(snap_*)，会污染训练集。"
+        f"请先删除 {DS_DIR} 后重新运行"
+    )
     print(f"📸 找到 {len(imgs)} 张战斗截图，开始 Gemini 自动标注...", flush=True)
 
     for split in ("train", "val"):

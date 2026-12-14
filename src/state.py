@@ -51,6 +51,8 @@ class GameState:
     grid: List[List[CellState]] = field(default_factory=list)
     threats: List[ZombieThreat] = field(default_factory=list)
     drops: List[DropItem] = field(default_factory=list)
+    zombies: List[Tuple[int, int, bool]] = field(default_factory=list)  # 每只僵尸 (行, 列, 是否重装)
+    award: Optional[Tuple[int, int]] = None  # 通关奖励（钱袋/新植物卡片）的点击位置；出现即表示本关已获胜
 
     def to_summary(self) -> dict:
         ready_slots = [s.index + 1 for s in self.slots if s.ready]
@@ -68,6 +70,7 @@ class GameState:
             "water_empty": water_empty,
             "threats": [(t.row + 1, t.leftmost_col + 1, round(t.intensity, 1)) for t in self.threats],
             "drops": len(self.drops),
+            "award": self.award,
         }
 
     def to_dict(self) -> dict:
