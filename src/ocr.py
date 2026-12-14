@@ -154,3 +154,21 @@ def read_number(bgr: np.ndarray, height: int = 64) -> Optional[int]:
         if digits and score > 0.6:
             return int(digits)
     return None
+
+
+# 非战斗界面上可以安全点击推进的按钮文字（按优先级）。"返回"用于关掉误开的模仿者选种弹窗
+BUTTON_WORDS = ["再次尝试", "下一关", "继续", "点击开始", "开始冒险", "确定", "返回"]
+
+
+def find_button(bgr: np.ndarray) -> Optional[Tuple[str, Tuple[int, int]]]:
+    """OCR 全屏找推进按钮，返回 (按钮文字, 中心像素坐标)。缩到 900 高识别，坐标换回原图"""
+    h = bgr.shape[0]
+    k = min(1.0, 900.0 / h)
+    small = cv2.resize(bgr, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1 else bgr
+    texts = [(t.replace(" ", ""), s, b) for t, s, b in read_text(small) if s >= 0.7]
+    for word in BUTTON_WORDS:
+        for t, _, (x1, y1, x2, y2) in texts:
+            # 按钮文字很短；长句里带这些字（如说明文字）不算
+            if word in t and len(t) <= len(word) + 2:
+                return word, (int((x1 + x2) / 2 / k), int((y1 + y2) / 2 / k))
+    return None

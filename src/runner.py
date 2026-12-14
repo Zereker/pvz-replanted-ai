@@ -3,6 +3,7 @@
 PvZ Replanted V3 无人值守主运行器（Perception -> Strategy -> Action -> Telemetry）
 急停：鼠标甩到屏幕左上角，或按 Ctrl + C
 """
+import json
 import os
 import sys
 import subprocess
@@ -20,7 +21,7 @@ sys.path.insert(0, V3_DIR)
 from detect_window import capture_window, find_pvz_window, is_frontmost
 from layout import BANK_STRIP, CONFIRM_YES, LETS_ROCK
 from levels import level_info
-from ocr import read_level, read_speed
+from ocr import find_button, read_level, read_speed
 from perception import PerceptionEngine
 from strategy import CHOOSER_ROLES, StrategyEngine, deck_for
 from telemetry import TelemetryLogger
@@ -30,6 +31,14 @@ TARGET_SPEED = float(os.environ.get("PVZ_SPEED", "2.5"))  # 游戏内倍速档�
 
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.01
+DEBUG_FRAMES = open(os.environ["PVZ_DEBUG_FRAMES"], "a") if os.environ.get("PVZ_DEBUG_FRAMES") else None
+_dbg_last = [time.time()]
+from concurrent.futures import ThreadPoolExecutor
+ocr_pool = ThreadPoolExecutor(max_workers=1)
+USE_SPACE = os.environ.get("PVZ_SPACE_SUN", "1") == "1"
+space_state = {"t": 0.0}  # 上次按空格的时间
+SUN_HOVER = float(os.environ.get("PVZ_SUN_HOVER", "0.06"))
+sun_probe = []  # 本帧点过的已落地阳光位置，下一帧检查是否还在（统计点击命中率）
 
 TMP_SHOT = os.path.join(V3_DIR, "_v3_shot.png")
 
@@ -78,6 +87,7 @@ def main():
     round_recorded = False   # 本局胜负是否已记录
     battle_setup_done = False  # 本局是否已完成开局设置（关卡号、倍速）
     last_setup_try = 0.0
+    setup_job = None  # 后台 OCR 任务（关卡号 + 倍速）
     last_sun = None
     t_capture = time.time()
 
@@ -104,7 +114,8 @@ def main():
         dur = round(time.time() - round_stats["start"], 1)
         telemetry.log_round(result, level=round_stats["level"], speed=strategy.speed, duration_s=dur,
                             plants=round_stats["plants"], collects=round_stats["collects"],
-                            sun_gained=round_stats["sun_gained"])
+                            sun_gained=round_stats["sun_gained"], sun_probe=round_stats.get("probe"),
+                            sun_probe_miss=round_stats.get("probe_miss"))
         print(f"{'🏆 本局胜利' if result == 'win' else '💀 本局失败'}（{round_stats['level'] or '关卡未知'}）：用时 {dur}s，"
               f"种植 {round_stats['plants']} 次，点击阳光 {round_stats['collects']} 次，实际收到约 {round_stats['sun_gained']} 个", flush=True)
         round_recorded = True
@@ -162,19 +173,29 @@ def main():
                 non_battle_ticks = 0
                 if round_stats is None:
                     round_stats = {"start": time.time(), "plants": 0, "collects": 0, "sun_gained": 0, "level": None,
-                                   "speed_clicks": 0, "level_tries": 0}
+                                   "speed_clicks": 0, "level_tries": 0,
+                                   "probe": 0, "probe_miss": 0}
                     last_sun = None
                     round_recorded = False
                     battle_setup_done = False
+                    setup_job = None  # 上一局没跑完的 OCR 结果作废
                     strategy.reset_round()
                 # 开局设置（每局一次，失败则下一帧重试）：读关卡号、把游戏调到目标倍速
-                if not battle_setup_done and time.time() - last_setup_try > 2.0:
+                # 设置完成后仍每 10 秒复查一次倍速：失焦暂停/恢复后游戏会把倍速重置为 1.0x
+                # OCR（关卡号约 0.3~1.5 秒、倍速约 0.2 秒）放到后台线程，主循环不等它：
+                # 2.5 倍速下主循环每慢 1 秒，游戏里就过去 2.5 秒
+                if setup_job is None and time.time() - last_setup_try > (10.0 if battle_setup_done else 2.0):
                     last_setup_try = time.time()
-                    if round_stats["level"] is None:
-                        lv = read_level(bgr)
+                    want_level = round_stats["level"] is None and round_stats["level_tries"] < 10
+                    frame = bgr.copy()
+                    setup_job = ocr_pool.submit(lambda f=frame, wl=want_level: (read_level(f) if wl else None, read_speed(f), wl))
+                if setup_job is not None and setup_job.done():
+                    lv, sp, tried_level = setup_job.result()
+                    setup_job = None
+                    if tried_level and round_stats["level"] is None:
                         round_stats["level_tries"] += 1
                         if lv is None and round_stats["level_tries"] >= 10 and strategy.level is not None:
-                            # 连续 10 次读不出：沿用上一局通关后推断的下一关（OCR 每次几百毫秒，不能一直重试拖慢战斗）
+                            # 连续 10 次读不出：沿用上一局通关后推断的下一关
                             lv = (strategy.level.area, strategy.level.sub)
                             print("🗺️  关卡号读不出，按上一局通关顺序推断", flush=True)
                         if lv:
@@ -183,7 +204,6 @@ def main():
                             li = strategy.level
                             print(f"🗺️  关卡 {li.name}：{li.scene}{'（夜）' if li.night else ''} {li.rows} 行"
                                   f"{'，特殊关 ' + li.special if li.special else ''}", flush=True)
-                    sp = read_speed(bgr)
                     if sp:
                         strategy.speed = sp[0]  # 策略的时间换算始终用实际读到的倍速
                     speed_ok = sp is not None and abs(sp[0] - TARGET_SPEED) <= 0.01
@@ -196,8 +216,9 @@ def main():
                         round_stats["speed_clicks"] += 1
                         print(f"⏩ 游戏倍速 {sp[0]}x -> 目标 {TARGET_SPEED}x（第 {round_stats['speed_clicks']} 次）", flush=True)
                         last_setup_try = time.time() - 1.4  # 尽快复读
-                    # 调到目标档，或已尝试 8 次（放弃，按实际倍速运行），并且读到了关卡号：本局设置完成
-                    battle_setup_done = round_stats["level"] is not None and sp is not None \
+                    # 调到目标档（或已尝试 8 次），且关卡号已读到或已放弃：本局设置完成
+                    level_done = round_stats["level"] is not None or round_stats["level_tries"] >= 10
+                    battle_setup_done = level_done and sp is not None \
                         and (speed_ok or round_stats["speed_clicks"] >= 8)
                 # 用卡牌图库补认还没认出的卡槽（开局 + 每 5 秒一次）。已认出的不覆盖：
                 # 选卡页上的卡片是亮的、最准；战斗中冷却变灰的卡偶尔会被认错
@@ -248,14 +269,37 @@ def main():
                 continue
 
             # 先把场上的阳光一次点完（每次点击几十毫秒），再做种植决策：捡阳光不和种植抢同一帧
-            if state.screen == "IN_BATTLE" and state.drops:
+            if state.screen == "IN_BATTLE" and round_stats is not None and sun_probe:
+                # 上一轮点过的已落地阳光，这一帧还在原地 = 点击没生效
+                tol = perception.layout.length(15)
+                for x, y in sun_probe:
+                    round_stats["probe"] += 1
+                    if any(abs(d.px - x) <= tol and abs(d.py - y) <= tol for d in state.drops):
+                        round_stats["probe_miss"] += 1
+                sun_probe.clear()
+                if round_stats["probe"] // 10 != round_stats.get("_lp", 0):
+                    round_stats["_lp"] = round_stats["probe"] // 10
+                    print(f"☀️  已落地阳光点击 {round_stats['probe']} 次，未生效 {round_stats['probe_miss']} 次", flush=True)
+            # 空格键一次收走场上全部阳光（Replanted 快捷键，含下落中的）。不依赖阳光检测（黄色检测会把向日葵等误判成阳光），
+            # 战斗中每 0.4 秒按一次；关掉（PVZ_SPACE_SUN=0）时退回鼠标逐个点击
+            fallback = [] if USE_SPACE else list(state.drops)
+            if USE_SPACE and state.screen == "IN_BATTLE" and time.time() - space_state["t"] >= 0.4:
+                pyautogui.keyDown("space")   # 和点击一样，按下后停一下：瞬时按放游戏可能收不到
+                time.sleep(0.03)
+                pyautogui.keyUp("space")
+                space_state["t"] = time.time()
+            if state.screen == "IN_BATTLE" and fallback:
                 clicked = 0
-                for d in sorted(state.drops, key=lambda d: not d.settled):
+                for d in sorted(fallback, key=lambda d: not d.settled):
                     if strategy._is_recent(d.px, d.py, state.timestamp):
                         continue
                     lead = 0 if d.settled else min(d.vy * (time.time() - t_capture + 0.03), 200.0 * scale_y)
                     lx, ly = to_logic(d.px, int(d.py + lead))
+                    pyautogui.moveTo(lx, ly)
+                    time.sleep(SUN_HOVER)  # 游戏对"鼠标刚移过来就按下"常不响应（同调速按钮），先停一下
                     real_click(lx, ly, 0.03)
+                    if d.settled and round_stats is not None:
+                        sun_probe.append((d.px, d.py))
                     strategy.recent_clicks.append((state.timestamp, d.px, d.py))
                     clicked += 1
                     if clicked >= 6:
@@ -269,6 +313,15 @@ def main():
                 last_sun = state.sun
 
             action = strategy.decide(state)
+            if DEBUG_FRAMES and state.screen == "IN_BATTLE":
+                _now = time.time()
+                DEBUG_FRAMES.write(json.dumps({
+                    "t": round(_now, 2), "dt": round(_now - _dbg_last[0], 3), "sun": state.sun,
+                    "drops": [(d.px, d.py, int(d.settled)) for d in state.drops],
+                    "zombies": state.zombies, "act": action.kind, "why": action.reason,
+                    "speed": strategy.speed}, ensure_ascii=False) + "\n")
+                DEBUG_FRAMES.flush()
+                _dbg_last[0] = _now
 
             if action.kind != "NOOP":
                 telemetry.log_event(state, action.kind, action.reason)
@@ -319,6 +372,9 @@ def main():
                     lx, ly = to_logic(hit[0], hit[1])
                     print(f"⏸️  {action.reason}", flush=True)
                     real_click(lx, ly)
+                    if round_stats is not None:
+                        battle_setup_done = False          # 恢复后倍速回到 1.0x，马上重新调速
+                        round_stats["speed_clicks"] = 0
                     time.sleep(0.8)
 
             elif action.kind == "AUTO_SELECT_CARDS":
@@ -388,6 +444,21 @@ def main():
                         real_click(lx, ly, 0.08)
                         time.sleep(1.2)
                         continue
+                btn = find_button(bgr)
+                if btn:
+                    if btn[0] == "再次尝试":
+                        end_round("lose")  # 游戏结束弹窗没被识别成 GAME_OVER 时，也要记一局失败
+                    lx, ly = to_logic(*btn[1])
+                    print(f"🏆 {action.reason}：点击「{btn[0]}」", flush=True)
+                    pyautogui.moveTo(lx, ly)
+                    time.sleep(0.2)  # 先悬停：游戏对鼠标刚移过来的第一次点击不响应
+                    real_click(lx, ly, 0.06)
+                    time.sleep(1.0)
+                    continue
+                if perception.layout.locate(bgr):
+                    # 卡槽栏在画面上（选卡页滑入中/战斗过渡）：不盲点，中线上有模仿者卡等会误触
+                    time.sleep(0.5)
+                    continue
                 print(f"🏆 {action.reason}", flush=True)
                 for ry in (0.88, 0.78, 0.55):
                     lx, ly = to_logic(int(w * 0.5), int(h * ry))
