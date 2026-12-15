@@ -18,7 +18,7 @@ ROOT_DIR = os.path.dirname(V3_DIR)
 sys.path.insert(0, ROOT_DIR)
 sys.path.insert(0, V3_DIR)
 
-from detect_window import capture_window, find_pvz_window, is_frontmost
+from detect_window import capture_window, find_pvz_window, fit_window_onscreen, is_frontmost
 from layout import BANK_STRIP, CONFIRM_YES, LETS_ROCK
 from levels import level_info
 from ocr import find_button, read_level, read_speed
@@ -42,11 +42,24 @@ sun_probe = []  # 本帧点过的已落地阳光位置，下一帧检查是否�
 
 TMP_SHOT = os.path.join(V3_DIR, "_v3_shot.png")
 
-def real_click(x: int, y: int, hold: float = 0.05):
+def on_screen(x: int, y: int) -> bool:
+    sw, sh = pyautogui.size()
+    return 0 < x < sw - 1 and 0 < y < sh - 1  # 也避开四角：鼠标到角落会触发急停
+
+
+def real_click(x: int, y: int, hold: float = 0.05, hover: float = 0.08) -> bool:
+    """游戏对"鼠标刚移过来就按下"常不响应（只当作悬停），所以先移过去停一下再按。
+    目标在屏幕外（窗口部分超出屏幕）时不点，返回 False"""
+    if not on_screen(x, y):
+        print(f"🚫 点击目标 ({x},{y}) 在屏幕外，跳过", flush=True)
+        return False
     pyautogui.moveTo(x, y)
+    if hover > 0:
+        time.sleep(hover)
     pyautogui.mouseDown()
     time.sleep(hold)
     pyautogui.mouseUp()
+    return True
 
 
 def acquire_single_instance_lock():
@@ -88,6 +101,7 @@ def main():
     battle_setup_done = False  # 本局是否已完成开局设置（关卡号、倍速）
     last_setup_try = 0.0
     setup_job = None  # 后台 OCR 任务（关卡号 + 倍速）
+    last_offscreen_warn = 0.0
     last_sun = None
     t_capture = time.time()
 
@@ -139,6 +153,18 @@ def main():
                 subprocess.run(["open", "-a", "PvZ Replanted"], check=False)
                 time.sleep(5.0)
                 continue
+            sw, sh = pyautogui.size()
+            if (win["x"] < 0 or win["y"] < 0 or win["x"] + win["w"] > sw or win["y"] + win["h"] > sh) \
+                    and time.time() - last_offscreen_warn > 5:
+                # 窗口（部分）超出屏幕：先尝试整体挪回屏幕内（只移动不改大小，改大小游戏会弹分辨率确认框）。
+                # 挪不了也照常运行：所有位置都从当前窗口和画面算出，只是屏幕外的点击目标会被跳过
+                last_offscreen_warn = time.time()
+                if fit_window_onscreen(win, sw, sh):
+                    print(f"🪟 游戏窗口 {win['w']}x{win['h']}@({win['x']},{win['y']}) 超出屏幕，已挪回屏幕内", flush=True)
+                    time.sleep(0.5)
+                    continue
+                print(f"⚠️  游戏窗口 {win['w']}x{win['h']}@({win['x']},{win['y']}) 超出屏幕 {sw}x{sh} 且无法挪动，"
+                      f"屏幕外的按钮/格子点不到（建议全屏）", flush=True)
 
             # 按窗口 ID 抓图：即使游戏被其他窗口挡住也能看到画面（感知永不中断，游戏结束/胜利都能察觉）
             t_capture = time.time()
@@ -210,9 +236,7 @@ def main():
                     if sp and not speed_ok and front and round_stats["speed_clicks"] < 8:
                         # 游戏对"鼠标刚移过来的第一次点击"不响应（只算悬停）：先移过去停 0.2 秒再点，每次升一档
                         lx, ly = to_logic(*sp[1])
-                        pyautogui.moveTo(lx, ly)
-                        time.sleep(0.2)
-                        real_click(lx, ly, 0.05)
+                        real_click(lx, ly, 0.05, hover=0.2)
                         round_stats["speed_clicks"] += 1
                         print(f"⏩ 游戏倍速 {sp[0]}x -> 目标 {TARGET_SPEED}x（第 {round_stats['speed_clicks']} 次）", flush=True)
                         last_setup_try = time.time() - 1.4  # 尽快复读
@@ -295,9 +319,8 @@ def main():
                         continue
                     lead = 0 if d.settled else min(d.vy * (time.time() - t_capture + 0.03), 200.0 * scale_y)
                     lx, ly = to_logic(d.px, int(d.py + lead))
-                    pyautogui.moveTo(lx, ly)
-                    time.sleep(SUN_HOVER)  # 游戏对"鼠标刚移过来就按下"常不响应（同调速按钮），先停一下
-                    real_click(lx, ly, 0.03)
+                    # 游戏对"鼠标刚移过来就按下"常不响应（同调速按钮），先停一下
+                    real_click(lx, ly, 0.03, hover=SUN_HOVER)
                     if d.settled and round_stats is not None:
                         sun_probe.append((d.px, d.py))
                     strategy.recent_clicks.append((state.timestamp, d.px, d.py))
@@ -450,9 +473,7 @@ def main():
                         end_round("lose")  # 游戏结束弹窗没被识别成 GAME_OVER 时，也要记一局失败
                     lx, ly = to_logic(*btn[1])
                     print(f"🏆 {action.reason}：点击「{btn[0]}」", flush=True)
-                    pyautogui.moveTo(lx, ly)
-                    time.sleep(0.2)  # 先悬停：游戏对鼠标刚移过来的第一次点击不响应
-                    real_click(lx, ly, 0.06)
+                    real_click(lx, ly, 0.06, hover=0.2)  # 先悬停：游戏对鼠标刚移过来的第一次点击不响应
                     time.sleep(1.0)
                     continue
                 if perception.layout.locate(bgr):

@@ -4,7 +4,7 @@
   - 高层动作 6 个：等待 / 产阳光 / 进攻 / 防御 / 铺垫 / 急救（src/executors.py 负责具体种在哪）
   - 动作屏蔽：执行器当前没有可行摆放（没卡、冷却中、阳光不够、没位置）的动作不可选
   - 奖励（论文原文）：每消灭 1 个僵尸 +1.2；每有 1 个僵尸向左推进一格 -1/200；胜 +1，负 -5
-  - 每 0.5 秒（游戏内时间）做一次决策
+  - 每 1~3 秒（游戏内时间，随机）做一次决策，与实机测得的决策间隔一致
 """
 import os
 import random
@@ -41,7 +41,7 @@ def deck_for_level(level_no: int) -> List[Tuple[int, int]]:
 class PvZHRLEnv(gym.Env):
     metadata = {"render_modes": []}
 
-    def __init__(self, levels: List[int], decide_frames: int = 50, seed: Optional[int] = None,
+    def __init__(self, levels: List[int], decide_frames=(100, 300), seed: Optional[int] = None,
                  max_seconds: int = 900):
         super().__init__()
         self.levels = levels
@@ -115,8 +115,11 @@ class PvZHRLEnv(gym.Env):
         if action != NOOP and action in self._avail:
             slot, r, c = self._avail[action]
             self.sim.plant(slot, r, c)
-        # 推进 decide_frames 帧
-        self.sim.advance(self.decide_frames)
+        # 推进 decide_frames 帧。实机每轮决策约 0.8 秒（p90 1.2 秒）现实时间，2.5 倍速下即游戏内 2~3 秒、
+        # 1.5 倍速下约 1.2 秒；按区间随机抽取，让策略适应真实的决策间隔及其抖动
+        df = self.decide_frames
+        n = self.rng.randint(df[0], df[1]) if isinstance(df, (tuple, list)) else int(df)
+        self.sim.advance(n)
         # 击杀数 = 上一步存活 + 本步新刷出 - 当前存活（伴舞、小鬼等额外刷出的僵尸会造成少量误差）
         s = self.sim.world.scene
         new = 0
@@ -150,9 +153,9 @@ class PvZHRLEnv(gym.Env):
         return self._obs(), float(reward), terminated, truncated, info
 
 
-def run_heuristic(level: int, seed: int) -> str:
+def run_heuristic(level: int, seed: int, decide_frames=(100, 300)) -> str:
     """论文中的 HAI 基线：手写优先级（executors.heuristic_choice）"""
-    env = PvZHRLEnv([level], seed=seed)
+    env = PvZHRLEnv([level], seed=seed, decide_frames=decide_frames)
     env.reset(seed=seed)
     while True:
         a = heuristic_choice(env.st, env._avail, env.roles)

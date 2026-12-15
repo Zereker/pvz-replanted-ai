@@ -455,6 +455,8 @@ class StrategyEngine:
         for d in state.drops:
             if not d.settled:
                 continue  # 正在下落：等它落地再点
+            if d.kind == "sun" and os.environ.get("PVZ_SPACE_SUN", "1") == "1":
+                continue  # 阳光由空格键统一收；剩下的"阳光"多半是误检（水管、自行车等），不去点
             if not self._is_recent(d.px, d.py, state.timestamp):
                 self.recent_clicks.append((state.timestamp, d.px, d.py))
                 return Action("COLLECT_DROP", px=d.px, py=d.py, reason=f"收集掉落物:{d.kind}")

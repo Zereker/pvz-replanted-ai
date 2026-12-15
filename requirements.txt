@@ -3,6 +3,7 @@ numpy
 opencv-python-headless
 pyautogui
 pyobjc-framework-Quartz
+pyobjc-framework-ApplicationServices
 ultralytics
 gymnasium
 stable-baselines3

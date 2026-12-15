@@ -117,7 +117,19 @@ def read_speed(bgr: np.ndarray) -> Optional[Tuple[float, Tuple[int, int]]]:
         return None
     k = 2.0 * 900.0 / h
     big = cv2.resize(roi, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC)
-    for text, _, (bx1, by1, bx2, by2) in read_text(big):
+    boxes = read_text(big)
+    # "1.0x" 有时被拆成 "1.0" 和 "X" 两个框：把紧挨在右边、同一行的 "x" 框并进来
+    merged = []
+    for text, sc, (bx1, by1, bx2, by2) in boxes:
+        t = text.replace(" ", "")
+        if re.fullmatch(r"[0-9][.,:][0-9]", t):
+            for t2, _, (cx1, cy1, cx2, cy2) in boxes:
+                bh = by2 - by1
+                if t2.strip() in ("x", "X", "×") and -bh * 0.5 <= cx1 - bx2 < bh * 1.5 and abs((cy1 + cy2) - (by1 + by2)) < bh:
+                    t, bx2 = t + "x", cx2
+                    break
+        merged.append((t, sc, (bx1, by1, bx2, by2)))
+    for text, _, (bx1, by1, bx2, by2) in merged:
         m = SPEED_RE.search(text.replace(" ", ""))
         if not m:
             continue
@@ -157,7 +169,7 @@ def read_number(bgr: np.ndarray, height: int = 64) -> Optional[int]:
 
 
 # 非战斗界面上可以安全点击推进的按钮文字（按优先级）。"返回"用于关掉误开的模仿者选种弹窗
-BUTTON_WORDS = ["再次尝试", "下一关", "继续", "点击开始", "开始冒险", "确定", "返回"]
+BUTTON_WORDS = ["再次尝试", "下一关", "继续", "点击开始", "开始冒险", "冒险", "确定", "返回"]  # 主菜单石碑上"开始/冒险"分两行
 
 
 def find_button(bgr: np.ndarray) -> Optional[Tuple[str, Tuple[int, int]]]:

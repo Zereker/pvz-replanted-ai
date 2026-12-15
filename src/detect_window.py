@@ -32,6 +32,7 @@ def find_pvz_window():
                     "w": w,
                     "h": h,
                     "window_id": int(win.get("kCGWindowNumber", 0)),
+                    "pid": int(win.get("kCGWindowOwnerPID", 0)),
                 }
     return best
 
@@ -46,6 +47,34 @@ def is_frontmost(window_id: int) -> bool:
             if int(b.get("Width", 0)) < 50 or int(b.get("Height", 0)) < 50:
                 continue  # 跳过极小的辅助窗口
             return int(win.get("kCGWindowNumber", 0)) == window_id
+    return False
+
+
+def fit_window_onscreen(win: dict, sw: int, sh: int, top: int = 25) -> bool:
+    """窗口超出屏幕时，用辅助功能接口把它整体挪回屏幕内（只移动、不改大小：改大小会触发游戏的分辨率确认框）。
+    窗口本身比屏幕大时挪不全，尽量让左上角对齐（卡槽栏、草坪大部分在左侧）。成功返回 True。
+    需要"辅助功能"权限（与鼠标控制同一个权限）。"""
+    try:
+        import ApplicationServices as AX
+    except ImportError:
+        return False
+    nx = min(max(0, win["x"]), max(0, sw - win["w"]))
+    ny = min(max(top, win["y"]), max(top, sh - win["h"]))
+    if (nx, ny) == (win["x"], win["y"]):
+        return False
+    app = AX.AXUIElementCreateApplication(win["pid"])
+    err, wins = AX.AXUIElementCopyAttributeValue(app, AX.kAXWindowsAttribute, None)
+    if err or not wins:
+        return False
+    for w in wins:
+        _, pos = AX.AXUIElementCopyAttributeValue(w, AX.kAXPositionAttribute, None)
+        _, size = AX.AXUIElementCopyAttributeValue(w, AX.kAXSizeAttribute, None)
+        if size is None:
+            continue
+        ok, sz = AX.AXValueGetValue(size, AX.kAXValueCGSizeType, None)
+        if ok and abs(sz.width - win["w"]) <= 2 and abs(sz.height - win["h"]) <= 30:
+            pt = AX.AXValueCreate(AX.kAXValueCGPointType, Quartz.CGPointMake(nx, ny))
+            return AX.AXUIElementSetAttributeValue(w, AX.kAXPositionAttribute, pt) == 0
     return False
 
 

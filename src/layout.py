@@ -33,6 +33,9 @@ BANK_STRIP = (115, 36, 995, 171)     # 10 个卡槽所在的条带
 CHOOSER_HEADER = (201, 153, 460, 198)  # 选卡面板标题栏的大致位置（棕色），用于快速判断是否可能在选卡页
 # 战斗中草坪范围（镜头固定时）。5 行实测；6 行（泳池/浓雾）按原版 PvZ 规律与 5 行共用纵向范围
 LAWN = (300, 245, 1110, 830)
+# 草坪属于游戏世界（镜头），不随卡槽栏贴左上角：世界画面按高度缩放、水平居中。
+# 参考截图宽 1440，世界水平中心 x=720；纵向与卡槽栏同一缩放、同一顶边（实测 16:10 与 16:9 全屏都吻合）
+REF_CENTER_X = 720.0
 
 # ---- chooser 锚点组（参考坐标）----
 CHOOSER_ANCHOR_XY = (226, 180)       # templates/chooser_anchor.png 在参考截图中的左上角
@@ -156,17 +159,30 @@ class Layout:
     def slot(self, i: int) -> Tuple[int, int]:
         return self.bank.pt(SLOT0[0] + SLOT_STEP * i, SLOT0[1])
 
+    # ---------------- 草坪（世界坐标）组 ----------------
+    def world_pt(self, x: float, y: float) -> Tuple[int, int]:
+        b = self.bank
+        cx = b._shape[1] / 2.0
+        return (int(round(cx + (x - REF_CENTER_X) * b.s)), int(round(b.ay + (y - b.ref_xy[1]) * b.s)))
+
+    def world_to_ref(self, px: float, py: float) -> Tuple[float, float]:
+        b = self.bank
+        cx = b._shape[1] / 2.0
+        return REF_CENTER_X + (px - cx) / b.s, b.ref_xy[1] + (py - b.ay) / b.s
+
     def lawn_rect(self) -> Tuple[int, int, int, int]:
-        return self.rect(LAWN)
+        x1, y1 = self.world_pt(LAWN[0], LAWN[1])
+        x2, y2 = self.world_pt(LAWN[2], LAWN[3])
+        return x1, y1, x2, y2
 
     def cell(self, r: int, c: int, rows: int, cols: int = 9) -> Tuple[int, int]:
         x1, y1, x2, y2 = LAWN
         cw, ch = (x2 - x1) / cols, (y2 - y1) / rows
-        return self.bank.pt(x1 + cw * (c + 0.5), y1 + ch * (r + 0.5))
+        return self.world_pt(x1 + cw * (c + 0.5), y1 + ch * (r + 0.5))
 
     def px_to_cell(self, px: float, py: float, rows: int, cols: int = 9) -> Tuple[int, int, bool]:
         """画面像素 -> (row, col, 是否在草坪内)；越界时夹到边界"""
-        rx, ry = self.bank.to_ref(px, py)
+        rx, ry = self.world_to_ref(px, py)
         x1, y1, x2, y2 = LAWN
         c = int(np.floor((rx - x1) / ((x2 - x1) / cols)))
         r = int(np.floor((ry - y1) / ((y2 - y1) / rows)))
